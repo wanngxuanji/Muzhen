@@ -21,7 +21,8 @@ _MIN_OCR_HEIGHT = 96
 _MAX_OCR_WIDTH = 960
 _DET_LIMIT_TYPE = "max"
 _DET_LIMIT_SIDE_LEN = 960
-_DET_HORIZONTAL_EXPAND_RATIO = 0.45
+_DET_HORIZONTAL_EXPAND_RATIO = 0.0
+_DET_FRAGMENT_MERGE_GAP_RATIO = 0.85
 _DEFAULT_TEXT_SCORE = 0.5
 _DET_MOBILE_THRESH = 0.30
 _DET_MOBILE_BOX_THRESH = 0.55
@@ -174,8 +175,91 @@ def _can_use_decoupled_ocr(engine: Any) -> bool:
     )
 
 
+def _merge_same_line_det_fragments(
+    boxes_arr: Any,
+    img_w: int,
+    img_h: int,
+    *,
+    max_gap_ratio: float = _DET_FRAGMENT_MERGE_GAP_RATIO,
+) -> list[np.ndarray]:
+    """Merge horizontally adjacent same-line Det fragments without expanding outer boundaries."""
+    if boxes_arr is None or len(boxes_arr) == 0:
+        return []
+
+    max_x = float(max(0, img_w - 1))
+    max_y = float(max(0, img_h - 1))
+    items: list[tuple[float, float, float, float, np.ndarray]] = []
+    for box in boxes_arr:
+        pts = np.asarray(box, dtype=np.float32).copy()
+        pts[:, 0] = np.clip(pts[:, 0], 0.0, max_x)
+        pts[:, 1] = np.clip(pts[:, 1], 0.0, max_y)
+        x1 = float(pts[:, 0].min())
+        x2 = float(pts[:, 0].max())
+        y1 = float(pts[:, 1].min())
+        y2 = float(pts[:, 1].max())
+        items.append((x1, y1, x2, y2, pts))
+
+    items.sort(key=lambda it: (it[0], it[1]))
+    groups: list[list[Any]] = []
+    for x1, y1, x2, y2, pts in items:
+        rw = max(1.0, x2 - x1)
+        rh = max(1.0, y2 - y1)
+        rcy = 0.5 * (y1 + y2)
+        best_idx = -1
+        for idx, grp in enumerate(groups):
+            gx1, gy1, gx2, gy2, _pts_list = grp
+            gw = max(1.0, gx2 - gx1)
+            gh = max(1.0, gy2 - gy1)
+            gcy = 0.5 * (gy1 + gy2)
+            min_h = min(gh, rh)
+            max_h = max(gh, rh)
+            gap = x1 - gx2
+            if gap < -0.25 * min_h or gap > max_gap_ratio * max_h:
+                continue
+            if abs(gcy - rcy) > 0.25 * max_h:
+                continue
+            uy1 = min(gy1, y1)
+            uy2 = max(gy2, y2)
+            uh = uy2 - uy1
+            similar_height = uh <= 1.25 * min_h
+            small_in_group = (
+                rh < gh
+                and rw <= 1.3 * gh
+                and y1 >= gy1 - 0.15 * gh
+                and y2 <= gy2 + 0.15 * gh
+            )
+            small_in_curr = (
+                gh < rh
+                and gw <= 1.3 * rh
+                and gy1 >= y1 - 0.15 * rh
+                and gy2 <= y2 + 0.15 * rh
+            )
+            if similar_height or small_in_group or small_in_curr:
+                best_idx = idx
+                break
+        if best_idx >= 0:
+            grp = groups[best_idx]
+            grp[0] = min(grp[0], x1)
+            grp[1] = min(grp[1], y1)
+            grp[2] = max(grp[2], x2)
+            grp[3] = max(grp[3], y2)
+            grp[4].append(pts)
+        else:
+            groups.append([x1, y1, x2, y2, [pts]])
+
+    merged: list[np.ndarray] = []
+    for x1, y1, x2, y2, pts_list in groups:
+        if len(pts_list) == 1:
+            merged.append(pts_list[0])
+        else:
+            merged.append(
+                np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.float32)
+            )
+    return merged
+
+
 def _run_decoupled_ocr(engine: Any, prepared: np.ndarray) -> Any:
-    """Run decoupled Det, horizontal polygon expansion, crop, and Rec with text_score filtering."""
+    """Run decoupled Det, same-line fragment merge, optional expansion, crop, and Rec with text_score filtering."""
     from rapidocr.ch_ppocr_rec import TextRecInput
 
     det_model = engine._load_det_model()
@@ -185,8 +269,9 @@ def _run_decoupled_ocr(engine: Any, prepared: np.ndarray) -> Any:
     if det_boxes is None or len(det_boxes) == 0:
         return None
     img_h, img_w = prepared.shape[:2]
+    merged_boxes = _merge_same_line_det_fragments(det_boxes, img_w, img_h)
     expanded_boxes = _expand_det_boxes_horizontally(
-        det_boxes,
+        merged_boxes,
         img_w,
         img_h,
         expand_ratio=_DET_HORIZONTAL_EXPAND_RATIO,

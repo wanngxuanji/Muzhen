@@ -1024,7 +1024,64 @@ def test_recognize_roi_runtime_dml_error_falls_back_to_cpu(monkeypatch, caplog):
     assert any("directml" in rec.message.lower() for rec in caplog.records)
 
 
-def test_recognize_roi_decoupled_expands_boxes_and_filters_text_score(monkeypatch, caplog):
+def test_merge_same_line_det_fragments_bridges_inline_splits_without_outer_expansion():
+    from muzhen.core.ocr_engine import _DET_HORIZONTAL_EXPAND_RATIO, _merge_same_line_det_fragments
+
+    assert _DET_HORIZONTAL_EXPAND_RATIO == pytest.approx(0.0)
+
+    fragmented_line = np.array(
+        [
+            [[166.0, 26.0], [354.0, 26.0], [354.0, 68.0], [166.0, 68.0]],
+            [[371.0, 36.0], [393.0, 36.0], [393.0, 57.0], [371.0, 57.0]],
+            [[405.0, 28.0], [476.0, 28.0], [476.0, 68.0], [405.0, 68.0]],
+        ],
+        dtype=np.float32,
+    )
+    merged = _merge_same_line_det_fragments(fragmented_line, img_w=638, img_h=96)
+    assert len(merged) == 1
+    assert merged[0][:, 0].min() == pytest.approx(166.0)
+    assert merged[0][:, 0].max() == pytest.approx(476.0)
+    assert merged[0][:, 1].min() == pytest.approx(26.0)
+    assert merged[0][:, 1].max() == pytest.approx(68.0)
+
+    rotated_single = np.array(
+        [[[285.0, 27.0], [356.0, 26.0], [355.0, 67.0], [284.0, 68.0]]],
+        dtype=np.float32,
+    )
+    kept_single = _merge_same_line_det_fragments(rotated_single, img_w=638, img_h=96)
+    assert len(kept_single) == 1
+    assert np.allclose(kept_single[0], rotated_single[0])
+
+    subtitle_and_tall_bg_blob = np.array(
+        [
+            [[127.0, 29.0], [518.0, 29.0], [518.0, 65.0], [127.0, 65.0]],
+            [[506.0, 26.0], [590.0, 26.0], [590.0, 95.0], [506.0, 95.0]],
+        ],
+        dtype=np.float32,
+    )
+    unmerged_blob = _merge_same_line_det_fragments(subtitle_and_tall_bg_blob, img_w=638, img_h=96)
+    assert len(unmerged_blob) == 2
+
+    two_lines = np.array(
+        [
+            [[100.0, 10.0], [200.0, 10.0], [200.0, 40.0], [100.0, 40.0]],
+            [[210.0, 60.0], [310.0, 60.0], [310.0, 90.0], [210.0, 90.0]],
+        ],
+        dtype=np.float32,
+    )
+    assert len(_merge_same_line_det_fragments(two_lines, img_w=500, img_h=120)) == 2
+
+    wide_gap_same_line = np.array(
+        [
+            [[40.0, 20.0], [140.0, 20.0], [140.0, 60.0], [40.0, 60.0]],
+            [[260.0, 20.0], [360.0, 20.0], [360.0, 60.0], [260.0, 60.0]],
+        ],
+        dtype=np.float32,
+    )
+    assert len(_merge_same_line_det_fragments(wide_gap_same_line, img_w=500, img_h=100)) == 2
+
+
+def test_recognize_roi_decoupled_merges_fragments_and_filters_text_score(monkeypatch, caplog):
     import rapidocr
 
     captured_boxes: list[np.ndarray] = []
@@ -1036,6 +1093,7 @@ def test_recognize_roi_decoupled_expands_boxes_and_filters_text_score(monkeypatc
                     [
                         [[100.0, 20.0], [200.0, 20.0], [200.0, 60.0], [100.0, 60.0]],
                         [[210.0, 20.0], [310.0, 20.0], [310.0, 60.0], [210.0, 60.0]],
+                        [[410.0, 20.0], [490.0, 20.0], [490.0, 60.0], [410.0, 60.0]],
                     ],
                     dtype=np.float32,
                 )
@@ -1078,10 +1136,10 @@ def test_recognize_roi_decoupled_expands_boxes_and_filters_text_score(monkeypatc
     assert text == "测试"
     assert conf == pytest.approx(0.94)
     assert len(captured_boxes) == 2
-    assert captured_boxes[0][:, 0].min() == pytest.approx(82.0)
-    assert captured_boxes[0][:, 0].max() == pytest.approx(205.0)
-    assert captured_boxes[1][:, 0].min() == pytest.approx(205.0)
-    assert captured_boxes[1][:, 0].max() == pytest.approx(328.0)
+    assert captured_boxes[0][:, 0].min() == pytest.approx(100.0)
+    assert captured_boxes[0][:, 0].max() == pytest.approx(310.0)
+    assert captured_boxes[1][:, 0].min() == pytest.approx(410.0)
+    assert captured_boxes[1][:, 0].max() == pytest.approx(490.0)
 
     class _FakeBrokenHookRapidOCR:
         def __init__(self, params=None):
@@ -1107,7 +1165,7 @@ def test_recognize_roi_decoupled_expands_boxes_and_filters_text_score(monkeypatc
 
 
 @pytest.mark.integration
-def test_episode22_480p_recovers_leading_yi():
+def test_episode22_480p_recovers_leading_yi_and_avoids_edge_hallucinations():
     from muzhen.core.models import RoiRect
     from muzhen.core.postprocess import normalize_cjk_text
     from muzhen.core.video_reader import VideoReader
@@ -1121,15 +1179,25 @@ def test_episode22_480p_recovers_leading_yi():
         pytest.skip(f"Episode 22 video fixture not available: {video_path}")
 
     roi = RoiRect(0.10, 0.78, 0.80, 0.16)
+    engine = OcrEngine(provider="cpu", ocr_model="accurate")
+    expected_cases = (
+        (198800, "一下子变成零分了", False),
+        (391600, "会的", False),
+        (356500, "当然是你的事了", False),
+        (1209800, "精灵的运动跟陀螺一样迅速", False),
+        (174500, "然后长按这个+字键", True),
+    )
     with VideoReader(video_path) as reader:
         meta = reader.metadata
         x1, y1, x2, y2 = roi.to_pixels(meta.width, meta.height)
-        _fidx, _pts, frame_bgr = reader.read_frame_at_ms(meta.start_pts_ms + 198800)
-        roi_bgr = np.ascontiguousarray(frame_bgr[y1:y2, x1:x2])
-
-    engine = OcrEngine(provider="cpu", ocr_model="accurate")
-    raw_text, conf = engine.recognize_roi(roi_bgr)
-    text = normalize_cjk_text(raw_text)
-    assert text == "一下子变成零分了"
-    assert conf >= 0.90
+        for rel_ms, expected_text, reencode_jpeg in expected_cases:
+            _fidx, _pts, frame_bgr = reader.read_frame_at_ms(meta.start_pts_ms + rel_ms)
+            roi_bgr = np.ascontiguousarray(frame_bgr[y1:y2, x1:x2])
+            if reencode_jpeg:
+                ok, encoded = cv2.imencode(".jpg", roi_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+                assert ok
+                roi_bgr = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+            raw_text, conf = engine.recognize_roi(roi_bgr)
+            assert normalize_cjk_text(raw_text) == expected_text
+            assert conf >= 0.90
 
