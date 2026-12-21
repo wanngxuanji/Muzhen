@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import builtins
 import inspect
 import json
 import os
 import struct
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -564,3 +566,52 @@ def test_open_default_transport_unix_skips_foreign_uid_socket(
     result = discord_rpc._open_default_transport()
     assert result == owned_sock
     assert opened == [owned_sock]
+
+
+def test_windows_pipe_transport_close_cancels_win32_io_before_closing_handle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    pipe_path = r"\\.\pipe\muzhen-test-cancel"
+    in_close = {"active": False}
+
+    class _FakeHandle:
+        def fileno(self) -> int:
+            if in_close["active"]:
+                raise AssertionError("fileno() must not be called during close()")
+            return 4242
+
+        def close(self) -> None:
+            calls.append(("close", None))
+
+    real_open = builtins.open
+
+    def fake_open(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if path == pipe_path:
+            return _FakeHandle()
+        return real_open(path, *args, **kwargs)
+
+    fake_msvcrt = SimpleNamespace(
+        get_osfhandle=lambda fd: 98765 if fd == 4242 else -1,
+    )
+
+    monkeypatch.setattr(discord_rpc.sys, "platform", "win32")
+    monkeypatch.setattr(builtins, "open", fake_open)
+    monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
+    monkeypatch.setattr(
+        discord_rpc,
+        "_cancel_win32_io",
+        lambda osfhandle: (calls.append(("cancel", osfhandle)) or True),
+    )
+
+    transport = discord_rpc._WindowsPipeTransport(pipe_path)
+    in_close["active"] = True
+    transport.close()
+    transport.close()
+
+    assert calls == [("cancel", 98765), ("close", None)]
+
+
+def test_cancel_win32_io_ignores_invalid_handles() -> None:
+    assert discord_rpc._cancel_win32_io(0) is False
+    assert discord_rpc._cancel_win32_io(-1) is False

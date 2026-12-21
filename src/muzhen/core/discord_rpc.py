@@ -47,17 +47,43 @@ class DiscordIpcTransport(Protocol):
         ...
 
 
+def _cancel_win32_io(osfhandle: int) -> bool:
+    if sys.platform != "win32" or osfhandle in (0, -1):
+        return False
+    try:
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        cancel_io_ex = kernel32.CancelIoEx
+        cancel_io_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        cancel_io_ex.restype = ctypes.c_int
+        return bool(cancel_io_ex(ctypes.c_void_p(osfhandle), None))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 class _WindowsPipeTransport:
     def __init__(self, pipe_path: str) -> None:
         self._lock = threading.Lock()
         self._closed = False
         self._handle = open(pipe_path, "r+b", buffering=0)
+        self._osfhandle: int | None = None
+        if sys.platform == "win32":
+            try:
+                import msvcrt
+
+                raw_handle = int(msvcrt.get_osfhandle(self._handle.fileno()))
+                self._osfhandle = None if raw_handle in (0, -1) else raw_handle
+            except (OSError, ValueError, AttributeError):
+                self._osfhandle = None
 
     def write(self, data: bytes) -> None:
         handle = self._handle
         view = memoryview(data)
         total = 0
         while total < len(view):
+            if self._closed:
+                raise OSError("Discord IPC pipe closed")
             written = handle.write(view[total:])
             if not written:
                 raise OSError("Discord IPC pipe closed during write")
@@ -67,6 +93,8 @@ class _WindowsPipeTransport:
         handle = self._handle
         chunks = bytearray()
         while len(chunks) < count:
+            if self._closed:
+                raise OSError("Discord IPC pipe closed")
             part = handle.read(count - len(chunks))
             if not part:
                 raise OSError("Discord IPC pipe closed during read")
@@ -78,7 +106,11 @@ class _WindowsPipeTransport:
             if self._closed:
                 return
             self._closed = True
+            osfhandle = self._osfhandle
+            self._osfhandle = None
             handle = self._handle
+        if osfhandle is not None:
+            _cancel_win32_io(osfhandle)
         try:
             handle.close()
         except (OSError, ValueError):
