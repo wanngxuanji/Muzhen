@@ -287,7 +287,7 @@ class ReviewTable(QWidget):
 
         toolbar_sep = QFrame()
         toolbar_sep.setFixedSize(1, 16)
-        toolbar_sep.setStyleSheet("background-color: #2E2E2E;")
+        toolbar_sep.setStyleSheet("background-color: rgba(255, 255, 255, 0.08);")
 
         self.btn_merge = _CompactButton("Merge")
         self.btn_merge.setProperty("variant", "timing")
@@ -469,12 +469,13 @@ class ReviewTable(QWidget):
         preview_layout.addWidget(self.flag_banner)
 
         self.preview_label = QLabel("Select a subtitle row to inspect")
+        self.preview_label.setObjectName("roiPreviewLabel")
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview_label.setMinimumSize(180, 56)
         self.preview_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.preview_label.setStyleSheet(
-            "background-color: #0B0B0B; color: #6E6E6E; "
-            "border: 1px solid #2E2E2E; border-radius: 2px; padding: 4px;"
+            "background-color: #0B0B0B; color: #787878; "
+            "border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 5px; padding: 4px;"
         )
         preview_layout.addWidget(self.preview_label, 1)
 

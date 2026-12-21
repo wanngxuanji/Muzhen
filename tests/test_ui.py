@@ -2609,15 +2609,19 @@ def test_theme_uses_premiere_graphite_tokens_and_active_panel_selectors(qtbot):
     from muzhen.ui.icons import ICON_NAMES, make_icon
     from muzhen.ui.theme import PALETTE_TOKENS, STUDIO_DARK_QSS, build_studio_dark_qss
 
-    assert PALETTE_TOKENS["bg_gutter"] == "#111111"
-    assert PALETTE_TOKENS["bg_root"] == "#161616"
-    assert PALETTE_TOKENS["bg_panel"] == "#1D1D1D"
-    assert PALETTE_TOKENS["bg_header"] == "#232323"
-    assert PALETTE_TOKENS["bg_control"] == "#2A2A2A"
-    assert PALETTE_TOKENS["border_hairline"] == "#2E2E2E"
+    assert PALETTE_TOKENS["bg_gutter"] == "#191919"
+    assert PALETTE_TOKENS["bg_root"] == "#191919"
+    assert PALETTE_TOKENS["bg_panel"] == "#202020"
+    assert PALETTE_TOKENS["bg_panel_translucent"] == "rgba(28, 28, 28, 0.68)"
+    assert PALETTE_TOKENS["bg_header"] == "#262626"
+    assert PALETTE_TOKENS["bg_header_translucent"] == "rgba(38, 38, 38, 0.56)"
+    assert PALETTE_TOKENS["bg_control"] == "#2D2D2D"
+    assert PALETTE_TOKENS["border_hairline"] == "rgba(255, 255, 255, 0.08)"
     assert PALETTE_TOKENS["accent"] == "#2D8CEB"
+    assert PALETTE_TOKENS["accent_fluent"] == "#4CC2FF"
     assert PALETTE_TOKENS["timecode_blue"] == "#3EA6FF"
     assert PALETTE_TOKENS["roi_emerald"] == "#10B981"
+    assert PALETTE_TOKENS["media_opaque_bg"] == "#0B0B0B"
 
     qss = build_studio_dark_qss()
     assert qss == STUDIO_DARK_QSS
@@ -2650,7 +2654,7 @@ def test_type_a_workbench_three_panes_collapsible_settings_and_active_panel_bord
 
     assert isinstance(window.workbench_splitter, QSplitter)
     assert window.workbench_splitter.orientation() == Qt.Orientation.Horizontal
-    assert window.workbench_splitter.handleWidth() == 3
+    assert window.workbench_splitter.handleWidth() == 6
     assert window.workbench_splitter.childrenCollapsible() is False
     assert window.workbench_splitter.count() == 3
     assert window.workbench_splitter.widget(0) is window.settings_panel
@@ -4600,3 +4604,277 @@ def test_close_before_show_does_not_overwrite_persisted_splitter_or_geometry(
     assert after.splitter_sizes == [268, 456, 436]
     assert after.window_geometry_b64 == sentinel_geom
     assert after.settings_visible is False
+
+
+def test_build_studio_dark_qss_supports_translucent_and_solid_modes_with_pt_fonts(
+    qtbot,
+) -> None:
+    import re
+    from PySide6.QtGui import QColor, QPalette
+    from PySide6.QtWidgets import QApplication
+    from muzhen.ui.theme import (
+        STUDIO_DARK_QSS,
+        _escape_qss_url,
+        apply_studio_theme,
+        build_studio_dark_qss,
+        build_studio_palette,
+    )
+
+    solid_qss = build_studio_dark_qss(translucent=False)
+    mica_qss = build_studio_dark_qss(translucent=True)
+
+    assert solid_qss == STUDIO_DARK_QSS
+    assert solid_qss != mica_qss
+
+    assert "QMainWindow {\n    background-color: #191919;" in solid_qss
+    assert "QMainWindow {\n    background-color: transparent;" in mica_qss
+    assert "QDialog {\n    background-color: #191919;" in solid_qss
+    assert "QDialog {\n    background-color: #191919;" in mica_qss
+
+    assert (
+        "QWidget#centralWidget, QWidget#workbenchGutter {\n    background-color: #191919;"
+        in solid_qss
+    )
+    assert (
+        "QWidget#centralWidget, QWidget#workbenchGutter {\n    background-color: transparent;"
+        in mica_qss
+    )
+
+    assert 'QFrame[panel="true"], QFrame[card="true"] {\n    background-color: #202020;' in solid_qss
+    assert (
+        'QFrame[panel="true"], QFrame[card="true"] {\n    background-color: rgba(28, 28, 28, 0.68);'
+        in mica_qss
+    )
+    assert "QFrame#panelHeader {\n    background-color: #262626;" in solid_qss
+    assert (
+        "QFrame#panelHeader {\n    background-color: rgba(38, 38, 38, 0.56);"
+        in mica_qss
+    )
+
+    for qss in (solid_qss, mica_qss):
+        assert "QToolTip {\n    background-color: #2C2C2C;" in qss
+        assert "QComboBox QAbstractItemView {\n    background-color: #242424;" in qss
+        assert "RoiCanvas {\n    background-color: #0B0B0B;" in qss
+        assert "QLabel#roiPreviewLabel {\n    background-color: #0B0B0B;" in qss
+        assert '"Segoe UI Variable Text"' in qss
+        assert re.findall(r"font-size\s*:\s*[^;]*px", qss) == []
+        assert re.search(r"font-size\s*:\s*[0-9.]+pt", qss) is not None
+        assert "/*" not in qss
+        assert "letter-spacing: 0.9px" not in qss
+        assert "QFrame#topBar" not in qss
+
+    assert _escape_qss_url(Path("C:/tmp/assets/check.svg")) == "C:/tmp/assets/check.svg"
+
+    class _FakeQuotedPath:
+        def as_posix(self) -> str:
+            return 'C:/tmp/a\\b/"icon".svg'
+
+    assert _escape_qss_url(_FakeQuotedPath()) == 'C:/tmp/a\\\\b/\\"icon\\".svg'
+
+    palette = build_studio_palette()
+    assert palette.color(QPalette.ColorRole.Window) == QColor("#191919")
+    assert palette.color(QPalette.ColorRole.WindowText) == QColor("#F3F3F3")
+    assert palette.color(QPalette.ColorRole.Base) == QColor("#202020")
+    assert palette.color(QPalette.ColorRole.AlternateBase) == QColor("#1A1A1A")
+    assert palette.color(QPalette.ColorRole.ToolTipBase) == QColor("#2C2C2C")
+    assert palette.color(QPalette.ColorRole.Button) == QColor("#2D2D2D")
+    assert palette.color(QPalette.ColorRole.Highlight) == QColor("#2D8CEB")
+    assert palette.color(QPalette.ColorRole.Shadow) == QColor("#0B0B0B")
+
+    app = QApplication.instance()
+    assert isinstance(app, QApplication)
+    try:
+        apply_studio_theme(app, translucent=True)
+        assert app.property("_muzhen_translucent_qss") is True
+        assert "rgba(28, 28, 28, 0.68)" in app.styleSheet()
+        assert "Segoe UI Variable Text" in app.font().families()
+    finally:
+        apply_studio_theme(app, translucent=False)
+    assert app.property("_muzhen_translucent_qss") is False
+    assert "#202020" in app.styleSheet()
+
+
+def test_make_icon_caches_rendered_pixmaps_across_calls(
+    qtbot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import muzhen.ui.icons as icons_mod
+
+    icons_mod.clear_icon_cache()
+    render_calls: list[tuple[str, str, int]] = []
+    real_render = icons_mod._render_svg_pixmap_uncached
+
+    def spy_render(svg_body: str, color: str, size: int) -> QPixmap:
+        render_calls.append((svg_body, color, size))
+        return real_render(svg_body, color, size)
+
+    monkeypatch.setattr(icons_mod, "_render_svg_pixmap_uncached", spy_render)
+
+    icon1 = icons_mod.make_icon("play", size=14)
+    assert not icon1.isNull()
+    assert not icon1.pixmap(14, 14).isNull()
+    assert len(render_calls) == 2
+
+    icon2 = icons_mod.make_icon("play", size=14)
+    assert not icon2.isNull()
+    assert len(render_calls) == 2
+
+    icon3 = icons_mod.make_icon("play", color="#FFFFFF", size=14)
+    assert not icon3.isNull()
+    assert len(render_calls) == 3
+
+    icon4 = icons_mod.make_icon("play", size=16)
+    assert not icon4.isNull()
+    assert len(render_calls) == 5
+
+    icons_mod.clear_icon_cache()
+    icon5 = icons_mod.make_icon("play", size=14)
+    assert not icon5.isNull()
+    assert len(render_calls) == 7
+
+
+def test_backdrop_selector_switches_mode_live_persists_and_falls_back_cleanly_offscreen(
+    qtbot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtWidgets import QApplication
+    from muzhen.core.settings import AppSettingsStore
+    from muzhen.ui.i18n import tr
+    import muzhen.ui.main_window as mw_mod
+    from muzhen.ui.main_window import MainWindow
+    from muzhen.ui.theme import apply_studio_theme
+
+    cfg_dir = tmp_path / "cfg"
+    store = AppSettingsStore(path=cfg_dir / "settings.json")
+
+    window = MainWindow(
+        preset_store=PresetStore(config_dir=cfg_dir),
+        settings_store=store,
+        auto_check_updates=False,
+        enable_discord_rpc=False,
+        language="en",
+    )
+    qtbot.addWidget(window)
+    window.show()
+
+    combo_modes = [
+        window.backdrop_combo.itemData(i) for i in range(window.backdrop_combo.count())
+    ]
+    assert combo_modes == ["mica", "mica_alt", "acrylic", "solid"]
+    assert window.backdrop_combo.currentData() == "mica"
+    assert window._translucent_active is False
+    assert window.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground) is False
+
+    acrylic_idx = window.backdrop_combo.findData("acrylic")
+    assert acrylic_idx >= 0
+    window.backdrop_combo.setCurrentIndex(acrylic_idx)
+    assert window._backdrop_mode == "acrylic"
+    assert store.load().backdrop_mode == "acrylic"
+    assert window._translucent_active is False
+    assert window.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground) is False
+
+    assert window.set_backdrop_mode("unknown_glass", persist=False) is False
+    assert window._backdrop_mode == "mica"
+    assert window.backdrop_combo.currentData() == "mica"
+
+    alt_idx = window.backdrop_combo.findData("mica_alt")
+    assert alt_idx >= 0
+    window.backdrop_combo.setCurrentIndex(alt_idx)
+    assert store.load().backdrop_mode == "mica_alt"
+    window.close()
+
+    reloaded = MainWindow(
+        preset_store=PresetStore(config_dir=cfg_dir),
+        settings_store=store,
+        auto_check_updates=False,
+        enable_discord_rpc=False,
+        language="en",
+    )
+    qtbot.addWidget(reloaded)
+    reloaded.show()
+    assert reloaded._backdrop_mode == "mica_alt"
+    assert reloaded.backdrop_combo.currentData() == "mica_alt"
+
+    for lang_code in ("en", "vi", "zh"):
+        reloaded.set_language(lang_code, persist=False)
+        assert reloaded.lbl_appearance.text() == tr(lang_code, "appearance_label")
+        assert [
+            reloaded.backdrop_combo.itemText(i)
+            for i in range(reloaded.backdrop_combo.count())
+        ] == [
+            tr(lang_code, "backdrop_mica"),
+            tr(lang_code, "backdrop_mica_alt"),
+            tr(lang_code, "backdrop_acrylic"),
+            tr(lang_code, "backdrop_solid"),
+        ]
+        assert reloaded.backdrop_combo.currentData() == "mica_alt"
+
+    app = QApplication.instance()
+    assert isinstance(app, QApplication)
+    dwm_calls: list[tuple[int, str]] = []
+
+    def fake_apply_backdrop(hwnd: int, mode: str) -> bool:
+        dwm_calls.append((hwnd, mode))
+        return mode != "solid"
+
+    monkeypatch.setattr(mw_mod, "apply_window_backdrop", fake_apply_backdrop)
+    reloaded._custom_frame_enabled = True
+    try:
+        assert reloaded.set_backdrop_mode("mica", persist=False) is True
+        assert reloaded._translucent_active is True
+        assert reloaded.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground) is True
+        assert app.property("_muzhen_translucent_qss") is True
+        assert "rgba(28, 28, 28, 0.68)" in app.styleSheet()
+
+        assert reloaded.set_backdrop_mode("solid", persist=False) is False
+        assert reloaded._translucent_active is False
+        assert reloaded.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground) is False
+        assert app.property("_muzhen_translucent_qss") is False
+        assert "#202020" in app.styleSheet()
+        assert [mode for _hwnd, mode in dwm_calls] == ["mica", "solid"]
+    finally:
+        reloaded._custom_frame_enabled = False
+        reloaded.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
+        apply_studio_theme(app, translucent=False)
+        reloaded.close()
+
+
+def test_minimum_size_hint_stays_within_1280x672_across_all_languages_and_backdrop_modes(
+    qtbot, tmp_path: Path
+) -> None:
+    from PySide6.QtWidgets import QWidget
+    from muzhen.core.settings import AppSettingsStore
+    from muzhen.ui.main_window import MainWindow
+
+    window = MainWindow(
+        preset_store=PresetStore(config_dir=tmp_path / "cfg"),
+        settings_store=AppSettingsStore(tmp_path / "settings.json"),
+        auto_check_updates=False,
+        enable_discord_rpc=False,
+        language="en",
+    )
+    qtbot.addWidget(window)
+    window.show()
+
+    assert window.centralWidget() is not None
+    assert window.centralWidget().objectName() == "centralWidget"
+    gutter = window.findChild(QWidget, "workbenchGutter")
+    assert gutter is not None
+    assert gutter.styleSheet() == ""
+
+    assert window.review_table.preview_label.objectName() == "roiPreviewLabel"
+    assert "#0B0B0B" in window.review_table.preview_label.styleSheet()
+
+    for lang_code in ("en", "vi", "zh"):
+        window.set_language(lang_code, persist=False)
+        for mode in ("mica", "mica_alt", "acrylic", "solid"):
+            window.set_backdrop_mode(mode, persist=False)
+            window.btn_toggle_settings.setChecked(True)
+            expanded = window.minimumSizeHint()
+            assert expanded.width() <= 1280, f"{lang_code}/{mode} w={expanded.width()}"
+            assert expanded.height() <= 672, f"{lang_code}/{mode} h={expanded.height()}"
+
+            window.btn_toggle_settings.setChecked(False)
+            collapsed = window.minimumSizeHint()
+            assert collapsed.width() <= 1280, f"{lang_code}/{mode} w={collapsed.width()}"
+            assert collapsed.height() <= 672, f"{lang_code}/{mode} h={collapsed.height()}"
+
+    window.close()

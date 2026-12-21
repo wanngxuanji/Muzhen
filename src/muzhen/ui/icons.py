@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QByteArray, Qt
+from PySide6.QtCore import QByteArray, QCoreApplication, Qt
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
@@ -139,8 +139,16 @@ _SVG_PATHS: dict[str, str] = {
 
 ICON_NAMES: tuple[str, ...] = tuple(_SVG_PATHS.keys())
 
+_PIXMAP_CACHE: dict[tuple[int, str, str, int], QPixmap] = {}
+_HOOKED_APP_ID: int | None = None
 
-def _render_svg_pixmap(svg_body: str, color: str, size: int) -> QPixmap:
+
+def clear_icon_cache() -> None:
+    """Clear the rendered vector icon pixmap cache."""
+    _PIXMAP_CACHE.clear()
+
+
+def _render_svg_pixmap_uncached(svg_body: str, color: str, size: int) -> QPixmap:
     svg_xml = (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" '
         f'fill="none" stroke="{color}" stroke-width="1.5" '
@@ -157,6 +165,24 @@ def _render_svg_pixmap(svg_body: str, color: str, size: int) -> QPixmap:
     renderer.render(painter)
     painter.end()
     pixmap.setDevicePixelRatio(float(scale))
+    return pixmap
+
+
+def _render_svg_pixmap(svg_body: str, color: str, size: int) -> QPixmap:
+    global _HOOKED_APP_ID
+    app = QCoreApplication.instance()
+    app_id = id(app)
+    normalized_size = max(8, int(size))
+    cache_key = (app_id, svg_body, color, normalized_size)
+    cached = _PIXMAP_CACHE.get(cache_key)
+    if cached is not None and not cached.isNull():
+        return cached
+    if app is not None and _HOOKED_APP_ID != app_id:
+        _HOOKED_APP_ID = app_id
+        app.aboutToQuit.connect(clear_icon_cache)
+    pixmap = _render_svg_pixmap_uncached(svg_body, color, normalized_size)
+    if not pixmap.isNull():
+        _PIXMAP_CACHE[cache_key] = pixmap
     return pixmap
 
 

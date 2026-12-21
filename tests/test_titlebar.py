@@ -667,3 +667,210 @@ def test_main_window_preserves_window_title_and_min_size_hint_with_titlebar(
 
     window.titlebar.btn_close.click()
     assert window.isVisible() is False
+
+
+def test_titlebar_followup_dblclk_fractional_dpi_hidden_and_sync_backdrop_flag(
+    qtbot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import muzhen.ui.titlebar as tb_mod
+    from muzhen.ui.titlebar import WM_NCLBUTTONDBLCLK, _query_frame_metrics
+
+    assert WM_NCLBUTTONDBLCLK == 0x00A3
+
+    host = QMainWindow()
+    qtbot.addWidget(host)
+    titlebar = FluentTitleBar(version=__version__, parent=host)
+    host.setMenuWidget(titlebar)
+    host.resize(900, 600)
+    host.show()
+
+    toggled: list[int] = []
+    fake_user32 = _FakeUser32(window_rect=(100, 50, 1225, 800))
+
+    dbl_max = wintypes.MSG()
+    dbl_max.hWnd = 0x12345
+    dbl_max.message = WM_NCLBUTTONDBLCLK
+    dbl_max.wParam = HTMAXBUTTON
+    assert handle_win32_frameless_native_event(
+        host,
+        titlebar,
+        b"windows_generic_MSG",
+        ctypes.addressof(dbl_max),
+        toggle_maximize_cb=lambda: toggled.append(1),
+        user32=fake_user32,
+        platform="win32",
+    ) == (True, 0)
+    assert toggled == []
+
+    dbl_cap = wintypes.MSG()
+    dbl_cap.hWnd = 0x12345
+    dbl_cap.message = WM_NCLBUTTONDBLCLK
+    dbl_cap.wParam = HTCAPTION
+    assert (
+        handle_win32_frameless_native_event(
+            host,
+            titlebar,
+            b"windows_generic_MSG",
+            ctypes.addressof(dbl_cap),
+            toggle_maximize_cb=lambda: toggled.append(1),
+            user32=fake_user32,
+            platform="win32",
+        )
+        is None
+    )
+
+    monkeypatch.setattr(host, "devicePixelRatioF", lambda: 1.25)
+    tb_origin = titlebar.mapTo(host, QPoint(0, 0))
+    max_rect = titlebar.btn_maximize.geometry()
+    phys_x = 100 + int((tb_origin.x() + max_rect.left()) * 1.25) + 1
+    phys_y = 50 + int((tb_origin.y() + 16) * 1.25)
+
+    ht_msg = wintypes.MSG()
+    ht_msg.hWnd = 0x12345
+    ht_msg.message = WM_NCHITTEST
+    ht_msg.lParam = _pack_lparam(phys_x, phys_y)
+    assert handle_win32_frameless_native_event(
+        host,
+        titlebar,
+        b"windows_generic_MSG",
+        ctypes.addressof(ht_msg),
+        toggle_maximize_cb=lambda: toggled.append(1),
+        user32=fake_user32,
+        platform="win32",
+    ) == (True, HTMAXBUTTON)
+
+    titlebar.hide()
+    assert (
+        handle_win32_frameless_native_event(
+            host,
+            titlebar,
+            b"windows_generic_MSG",
+            ctypes.addressof(ht_msg),
+            toggle_maximize_cb=lambda: toggled.append(1),
+            user32=fake_user32,
+            platform="win32",
+        )
+        is None
+    )
+    titlebar.show()
+
+    class _FailingDpiUser32(_FakeUser32):
+        def GetSystemMetricsForDpi(
+            self, index: ctypes.c_int, dpi: ctypes.c_uint
+        ) -> int:
+            raise OSError("GetSystemMetricsForDpi failed")
+
+    failing_user32 = _FailingDpiUser32(dpi=144, frame_x=5, frame_y=6, padded_border=7)
+    assert _query_frame_metrics(failing_user32, 0x12345) == (5, 6, 7)
+
+    backdrop_calls: list[tuple[int, str]] = []
+
+    def spy_backdrop(hwnd: int, mode: str, *, dwmapi: Any = None) -> bool:
+        backdrop_calls.append((hwnd, mode))
+        return False
+
+    monkeypatch.setattr(tb_mod, "apply_window_backdrop", spy_backdrop)
+    dummy_dwm = object()
+    assert (
+        sync_win32_frameless_frame(
+            0x12345,
+            apply_default_backdrop=False,
+            user32=fake_user32,
+            dwmapi=dummy_dwm,
+            platform="win32",
+        )
+        is True
+    )
+    assert backdrop_calls == []
+
+    assert (
+        sync_win32_frameless_frame(
+            0x12345,
+            apply_default_backdrop=True,
+            user32=fake_user32,
+            dwmapi=dummy_dwm,
+            platform="win32",
+        )
+        is True
+    )
+    assert backdrop_calls == [(0x12345, "solid")]
+
+
+def test_main_window_deactivate_clears_max_hover_and_native_event_dispatches(
+    qtbot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtCore import QEvent, QRect
+    from PySide6.QtGui import QScreen
+    from PySide6.QtWidgets import QApplication
+    import muzhen.ui.main_window as mw_mod
+    from muzhen.ui.main_window import MainWindow
+    from muzhen.ui.theme import apply_studio_theme
+
+    store = AppSettingsStore(tmp_path / "settings.json")
+    store.update(backdrop_mode="acrylic")
+
+    window = MainWindow(
+        preset_store=PresetStore(config_dir=tmp_path / "presets"),
+        settings_store=store,
+        auto_check_updates=False,
+        enable_discord_rpc=False,
+        language="en",
+    )
+    qtbot.addWidget(window)
+    window.show()
+
+    window.titlebar.set_maximize_hovered(True)
+    assert window.titlebar.btn_maximize.property("hovered") is True
+    window.changeEvent(QEvent(QEvent.Type.WindowDeactivate))
+    assert window.titlebar.btn_maximize.property("hovered") is False
+
+    dispatched: list[tuple[bytes, int]] = []
+
+    def fake_native_handler(
+        win, tb, event_type, message, *, toggle_maximize_cb
+    ):
+        dispatched.append((bytes(event_type), int(message)))
+        return (True, HTCAPTION)
+
+    monkeypatch.setattr(mw_mod, "handle_win32_frameless_native_event", fake_native_handler)
+    window._custom_frame_enabled = True
+    try:
+        assert window.nativeEvent(b"windows_generic_MSG", 999) == (True, HTCAPTION)
+        assert dispatched == [(b"windows_generic_MSG", 999)]
+    finally:
+        window._custom_frame_enabled = False
+
+    sync_calls: list[tuple[int, bool]] = []
+    dwm_calls: list[tuple[int, str]] = []
+
+    def fake_sync(hwnd: int, *, apply_default_backdrop: bool = True) -> bool:
+        sync_calls.append((hwnd, apply_default_backdrop))
+        return True
+
+    def fake_backdrop(hwnd: int, mode: str) -> bool:
+        dwm_calls.append((hwnd, mode))
+        return mode != "solid"
+
+    monkeypatch.setattr(mw_mod, "sync_win32_frameless_frame", fake_sync)
+    monkeypatch.setattr(mw_mod, "apply_window_backdrop", fake_backdrop)
+    monkeypatch.setattr(QScreen, "availableGeometry", lambda _self: QRect(0, 0, 1280, 672))
+
+    app = QApplication.instance()
+    assert isinstance(app, QApplication)
+    window.hide()
+    window.resize(1600, 900)
+    window._custom_frame_enabled = True
+    window._native_frame_synced = False
+    try:
+        window.show()
+        assert len(sync_calls) == 1
+        assert sync_calls[0][1] is False
+        assert len(dwm_calls) == 1
+        assert dwm_calls[0][1] == "acrylic"
+        assert window.width() <= 1280
+        assert window.height() <= 672
+    finally:
+        window._custom_frame_enabled = False
+        window.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
+        apply_studio_theme(app, translucent=False)
+        window.close()

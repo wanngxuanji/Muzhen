@@ -82,7 +82,7 @@ from muzhen.core.models import (
 from muzhen.core.ocr_engine import OcrEngine
 from muzhen.core.pipeline import ExtractionPipeline
 from muzhen.core.presets import PresetStore, RoiPreset
-from muzhen.core.settings import AppSettingsStore
+from muzhen.core.settings import VALID_BACKDROP_MODES, AppSettingsStore
 from muzhen.core.updater import GITHUB_REPO, UpdateInfo, UpdatePrefsStore, check_for_updates
 from muzhen.core.video_reader import VideoMetadata, VideoReader
 from muzhen.exporters import (
@@ -98,13 +98,18 @@ from muzhen.ui.icons import make_icon
 from muzhen.ui.playback_controller import PlaybackController
 from muzhen.ui.review_table import ReviewTable, _CompactButton, _ShrinkableLabel
 from muzhen.ui.roi_canvas import RoiCanvas, extract_dropped_video_path
+from muzhen.ui.theme import apply_studio_theme
 from muzhen.ui.titlebar import (
     FluentTitleBar,
     handle_win32_frameless_native_event,
     sync_win32_frameless_frame,
 )
 from muzhen.ui.update_dialog import UpdateDialog
-from muzhen.ui.win32_backdrop import _resolve_qpa_platform, apply_window_backdrop
+from muzhen.ui.win32_backdrop import (
+    _resolve_qpa_platform,
+    apply_window_backdrop,
+    is_win11_backdrop_supported,
+)
 from muzhen.ui.worker_manager import (
     FrameTestWorker,
     WorkerManager,
@@ -362,6 +367,7 @@ class MainWindow(QMainWindow):
         self._language_pref: str = normalized_pref
         self._lang: str = resolve_language(self._language_pref)
         self._backdrop_mode: str = "mica"
+        self._translucent_active: bool = False
         self._custom_frame_enabled: bool = (
             sys.platform == "win32" and _resolve_qpa_platform() != "offscreen"
         )
@@ -440,9 +446,12 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._apply_saved_settings()
+        if self._custom_frame_enabled and is_win11_backdrop_supported():
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._connect_signals()
         self._install_focus_tracking()
         self._sync_language_combo()
+        self._sync_backdrop_combo()
         self._refresh_presets()
         self._retranslate_ui()
         self._update_controls_state()
@@ -562,6 +571,7 @@ class MainWindow(QMainWindow):
     def _apply_saved_settings(self) -> None:
         saved = self._settings_store.load()
         self._backdrop_mode = saved.backdrop_mode
+        self._sync_backdrop_combo()
 
         if saved.render_provider == "cpu":
             self.btn_render_cpu.setChecked(True)
@@ -622,6 +632,7 @@ class MainWindow(QMainWindow):
 
     def _build_ui(self) -> None:
         central = QWidget()
+        central.setObjectName("centralWidget")
         self.setCentralWidget(central)
         main_layout = QVBoxLayout(central)
         main_layout.setContentsMargins(0, 0, 0, 0)
@@ -632,13 +643,12 @@ class MainWindow(QMainWindow):
 
         workbench_gutter = QWidget()
         workbench_gutter.setObjectName("workbenchGutter")
-        workbench_gutter.setStyleSheet("QWidget#workbenchGutter { background-color: #111111; }")
         gutter_layout = QVBoxLayout(workbench_gutter)
-        gutter_layout.setContentsMargins(4, 4, 4, 4)
+        gutter_layout.setContentsMargins(6, 4, 6, 6)
         gutter_layout.setSpacing(0)
 
         self.workbench_splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.workbench_splitter.setHandleWidth(3)
+        self.workbench_splitter.setHandleWidth(6)
         self.workbench_splitter.setChildrenCollapsible(False)
 
         self.settings_panel = QFrame()
@@ -848,6 +858,24 @@ class MainWindow(QMainWindow):
         lang_row.addWidget(self.lbl_language)
         lang_row.addWidget(self.language_combo, 1)
         body_layout.addLayout(lang_row)
+
+        appearance_row = QHBoxLayout()
+        appearance_row.setContentsMargins(0, 0, 0, 0)
+        appearance_row.setSpacing(6)
+        self.lbl_appearance = QLabel(tr(self._lang, "appearance_label"))
+        self.lbl_appearance.setProperty("role", "fieldLabel")
+        self.backdrop_combo = QComboBox()
+        self.backdrop_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.backdrop_combo.setMinimumContentsLength(6)
+        self.backdrop_combo.addItem(tr(self._lang, "backdrop_mica"), "mica")
+        self.backdrop_combo.addItem(tr(self._lang, "backdrop_mica_alt"), "mica_alt")
+        self.backdrop_combo.addItem(tr(self._lang, "backdrop_acrylic"), "acrylic")
+        self.backdrop_combo.addItem(tr(self._lang, "backdrop_solid"), "solid")
+        appearance_row.addWidget(self.lbl_appearance)
+        appearance_row.addWidget(self.backdrop_combo, 1)
+        body_layout.addLayout(appearance_row)
 
         body_layout.addWidget(_make_divider())
 
@@ -1115,7 +1143,7 @@ class MainWindow(QMainWindow):
 
         trim_sep = QFrame()
         trim_sep.setFixedSize(1, 16)
-        trim_sep.setStyleSheet("background-color: #2E2E2E;")
+        trim_sep.setStyleSheet("background-color: rgba(255, 255, 255, 0.08);")
 
         self.test_result_label = QLabel("")
         self.test_result_label.setObjectName("testResultLabel")
@@ -1168,7 +1196,7 @@ class MainWindow(QMainWindow):
         self.btn_export.setIcon(make_icon("export", color="#FFFFFF", size=12))
         self.btn_export.setIconSize(QSize(12, 12))
         self.btn_export.setFixedHeight(22)
-        self.btn_export.setStyleSheet("padding: 1px 8px; font-size: 11px; min-height: 16px;")
+        self.btn_export.setStyleSheet("padding: 1px 8px; font-size: 8.5pt; min-height: 16px;")
         self.btn_export.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_export.setCursor(Qt.CursorShape.PointingHandCursor)
 
@@ -1233,6 +1261,7 @@ class MainWindow(QMainWindow):
         self.btn_check_update.clicked.connect(lambda: self.check_for_updates_async(manual=True))
         self.btn_author_star.clicked.connect(self._on_author_star_clicked)
         self.language_combo.currentIndexChanged.connect(self._on_language_combo_changed)
+        self.backdrop_combo.currentIndexChanged.connect(self._on_backdrop_combo_changed)
         self.btn_rpc_on.toggled.connect(self._on_discord_rpc_settings_changed)
         self.chk_rpc_hide_filename.toggled.connect(self._on_discord_rpc_settings_changed)
         self.chk_rpc_show_github.toggled.connect(self._on_discord_rpc_settings_changed)
@@ -1305,11 +1334,31 @@ class MainWindow(QMainWindow):
             self.titlebar.set_app_icon(icon)
 
     def changeEvent(self, event: QEvent) -> None:
-        """Sync the titlebar maximize/restore glyph when window state changes."""
+        """Sync the titlebar maximize/restore glyph and hover state on window changes."""
         super().changeEvent(event)
-        if event.type() == QEvent.Type.WindowStateChange and hasattr(self, "titlebar"):
+        if not hasattr(self, "titlebar"):
+            return
+        etype = event.type()
+        if etype == QEvent.Type.WindowStateChange:
             self.titlebar.set_maximized(self.isMaximized())
             self.titlebar.set_maximize_hovered(False)
+        elif etype == QEvent.Type.WindowDeactivate:
+            self.titlebar.set_maximize_hovered(False)
+
+    def _clamp_window_to_screen(self) -> None:
+        """Clamp non-maximized window dimensions to the active screen work area."""
+        if self.isMaximized():
+            return
+        screen = self.screen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        if avail.width() <= 0 or avail.height() <= 0:
+            return
+        clamped_w = min(self.width(), avail.width())
+        clamped_h = min(self.height(), avail.height())
+        if clamped_w != self.width() or clamped_h != self.height():
+            self.resize(clamped_w, clamped_h)
 
     def showEvent(self, event: QShowEvent) -> None:
         """Synchronize the Win32 frameless frame and DWM backdrop on first show."""
@@ -1317,8 +1366,9 @@ class MainWindow(QMainWindow):
         if self._custom_frame_enabled and not self._native_frame_synced:
             self._native_frame_synced = True
             hwnd = int(self.winId())
-            sync_win32_frameless_frame(hwnd)
-            apply_window_backdrop(hwnd, self._backdrop_mode)
+            sync_win32_frameless_frame(hwnd, apply_default_backdrop=False)
+            self._clamp_window_to_screen()
+            self.set_backdrop_mode(self._backdrop_mode, persist=False)
 
     def nativeEvent(
         self, eventType: QByteArray | bytes, message: int
@@ -1375,6 +1425,51 @@ class MainWindow(QMainWindow):
                 pass
         self._sync_language_combo()
         self._retranslate_ui()
+
+    def _sync_backdrop_combo(self) -> None:
+        idx = self.backdrop_combo.findData(self._backdrop_mode)
+        if idx < 0:
+            idx = 0
+        self.backdrop_combo.blockSignals(True)
+        try:
+            self.backdrop_combo.setCurrentIndex(idx)
+        finally:
+            self.backdrop_combo.blockSignals(False)
+
+    def _on_backdrop_combo_changed(self, index: int) -> None:
+        mode = self.backdrop_combo.itemData(index)
+        if isinstance(mode, str):
+            self.set_backdrop_mode(mode, persist=True)
+
+    def set_backdrop_mode(self, mode: str, *, persist: bool = True) -> bool:
+        """Apply a Windows 11 DWM backdrop mode or Solid Dark fallback live."""
+        normalized = mode.strip().lower() if isinstance(mode, str) else "mica"
+        if normalized not in VALID_BACKDROP_MODES:
+            normalized = "mica"
+        self._backdrop_mode = normalized
+        self._sync_backdrop_combo()
+        if persist:
+            self._save_settings(backdrop_mode=normalized)
+
+        if self._custom_frame_enabled:
+            active = bool(apply_window_backdrop(int(self.winId()), normalized))
+        else:
+            active = False
+
+        self._translucent_active = active
+        if self._custom_frame_enabled:
+            if self.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground) != active:
+                self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, active)
+
+        app = QApplication.instance()
+        if isinstance(app, QApplication) and (
+            app.property("_muzhen_translucent_qss") != active
+            or not app.styleSheet().strip()
+        ):
+            apply_studio_theme(app, translucent=active)
+
+        self.update()
+        return active
 
     def _on_render_provider_toggled(
         self, _button: QAbstractButton, checked: bool
@@ -1555,6 +1650,22 @@ class MainWindow(QMainWindow):
         auto_idx = self.language_combo.findData("auto")
         if auto_idx >= 0:
             self.language_combo.setItemText(auto_idx, tr(lang, "lang_auto"))
+
+        self.lbl_appearance.setText(tr(lang, "appearance_label"))
+        self.backdrop_combo.blockSignals(True)
+        try:
+            backdrop_keys = {
+                "mica": "backdrop_mica",
+                "mica_alt": "backdrop_mica_alt",
+                "acrylic": "backdrop_acrylic",
+                "solid": "backdrop_solid",
+            }
+            for idx in range(self.backdrop_combo.count()):
+                code = self.backdrop_combo.itemData(idx)
+                if isinstance(code, str) and code in backdrop_keys:
+                    self.backdrop_combo.setItemText(idx, tr(lang, backdrop_keys[code]))
+        finally:
+            self.backdrop_combo.blockSignals(False)
 
         self.lbl_discord_rpc.setText(tr(lang, "discord_rpc"))
         self.btn_rpc_on.setText(tr(lang, "rpc_on"))

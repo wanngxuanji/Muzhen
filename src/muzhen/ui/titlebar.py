@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 import ctypes
 from ctypes import wintypes
+import math
 import sys
 from typing import Any, Literal
 
@@ -32,6 +33,7 @@ WM_NCCALCSIZE = 0x0083
 WM_NCHITTEST = 0x0084
 WM_NCLBUTTONDOWN = 0x00A1
 WM_NCLBUTTONUP = 0x00A2
+WM_NCLBUTTONDBLCLK = 0x00A3
 WM_NCMOUSELEAVE = 0x02A2
 
 HTCLIENT = 1
@@ -495,22 +497,25 @@ def _query_frame_metrics(user32: Any, hwnd: int) -> tuple[int, int, int]:
         except (AttributeError, OSError, TypeError, ValueError, ctypes.ArgumentError):
             dpi = 0
     if dpi > 0:
-        frame_x = int(
-            user32.GetSystemMetricsForDpi(
-                ctypes.c_int(SM_CXFRAME), ctypes.c_uint(dpi)
+        try:
+            frame_x = int(
+                user32.GetSystemMetricsForDpi(
+                    ctypes.c_int(SM_CXFRAME), ctypes.c_uint(dpi)
+                )
             )
-        )
-        frame_y = int(
-            user32.GetSystemMetricsForDpi(
-                ctypes.c_int(SM_CYFRAME), ctypes.c_uint(dpi)
+            frame_y = int(
+                user32.GetSystemMetricsForDpi(
+                    ctypes.c_int(SM_CYFRAME), ctypes.c_uint(dpi)
+                )
             )
-        )
-        padded = int(
-            user32.GetSystemMetricsForDpi(
-                ctypes.c_int(SM_CXPADDEDBORDER), ctypes.c_uint(dpi)
+            padded = int(
+                user32.GetSystemMetricsForDpi(
+                    ctypes.c_int(SM_CXPADDEDBORDER), ctypes.c_uint(dpi)
+                )
             )
-        )
-        return (frame_x, frame_y, padded)
+            return (frame_x, frame_y, padded)
+        except (AttributeError, OSError, TypeError, ValueError, ctypes.ArgumentError):
+            pass
     frame_x = int(user32.GetSystemMetrics(ctypes.c_int(SM_CXFRAME)))
     frame_y = int(user32.GetSystemMetrics(ctypes.c_int(SM_CYFRAME)))
     padded = int(user32.GetSystemMetrics(ctypes.c_int(SM_CXPADDEDBORDER)))
@@ -666,11 +671,11 @@ def handle_win32_frameless_native_event(
             ):
                 pass
 
-        win_local_x = int((x - origin_x) / dpr)
-        win_local_y = int((y - origin_y) / dpr)
+        win_local_x = math.floor((x - origin_x) / dpr)
+        win_local_y = math.floor((y - origin_y) / dpr)
         tb_origin = titlebar.mapTo(window, QPoint(0, 0))
         tb_pos = QPoint(win_local_x - tb_origin.x(), win_local_y - tb_origin.y())
-        if titlebar.rect().contains(tb_pos):
+        if titlebar.isVisibleTo(window) and titlebar.rect().contains(tb_pos):
             region = titlebar.hit_test_region(tb_pos)
             if region == "max_button":
                 titlebar.set_maximize_hovered(True)
@@ -695,6 +700,11 @@ def handle_win32_frameless_native_event(
             return (True, 0)
         return None
 
+    if msg_id == WM_NCLBUTTONDBLCLK:
+        if int(msg.wParam) == HTMAXBUTTON:
+            return (True, 0)
+        return None
+
     if msg_id == WM_NCMOUSELEAVE:
         titlebar.set_maximize_hovered(False)
         return None
@@ -705,6 +715,7 @@ def handle_win32_frameless_native_event(
 def sync_win32_frameless_frame(
     hwnd: int,
     *,
+    apply_default_backdrop: bool = True,
     user32: Any = None,
     dwmapi: Any = None,
     platform: str | None = None,
@@ -734,7 +745,7 @@ def sync_win32_frameless_frame(
     except (AttributeError, OSError, TypeError, ValueError, ctypes.ArgumentError):
         return False
 
-    if user32 is None or dwmapi is not None:
+    if apply_default_backdrop and (user32 is None or dwmapi is not None):
         apply_window_backdrop(hwnd, "solid", dwmapi=dwmapi)
 
     return bool(ok != 0)
@@ -771,6 +782,7 @@ __all__ = [
     "TITLEBAR_HEIGHT",
     "WM_NCCALCSIZE",
     "WM_NCHITTEST",
+    "WM_NCLBUTTONDBLCLK",
     "WM_NCLBUTTONDOWN",
     "WM_NCLBUTTONUP",
     "WM_NCMOUSELEAVE",
