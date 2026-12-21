@@ -19,6 +19,7 @@ from PySide6.QtGui import (
     QDropEvent,
     QKeyEvent,
     QLinearGradient,
+    QMouseEvent,
     QPainter,
     QPaintEvent,
     QPen,
@@ -122,6 +123,82 @@ class TrimRangeSlider(QSlider):
         super().__init__(orientation, parent)
         self._trim_in_ms: int | None = None
         self._trim_out_ms: int | None = None
+        self._groove_dragging: bool = False
+
+    def _value_from_x(self, x: float) -> int:
+        min_v = self.minimum()
+        max_v = self.maximum()
+        if max_v <= min_v:
+            return min_v
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        groove = self.style().subControlRect(
+            QStyle.ComplexControl.CC_Slider,
+            opt,
+            QStyle.SubControl.SC_SliderGroove,
+            self,
+        )
+        handle = self.style().subControlRect(
+            QStyle.ComplexControl.CC_Slider,
+            opt,
+            QStyle.SubControl.SC_SliderHandle,
+            self,
+        )
+        span_w = max(1, groove.width() - handle.width())
+        origin_x = groove.left() + handle.width() // 2
+        rel_x = max(0, min(span_w, int(round(x)) - origin_x))
+        return int(QStyle.sliderValueFromPosition(min_v, max_v, rel_x, span_w, opt.upsideDown))
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and self.maximum() > self.minimum()
+        ):
+            opt = QStyleOptionSlider()
+            self.initStyleOption(opt)
+            groove = self.style().subControlRect(
+                QStyle.ComplexControl.CC_Slider,
+                opt,
+                QStyle.SubControl.SC_SliderGroove,
+                self,
+            )
+            handle = self.style().subControlRect(
+                QStyle.ComplexControl.CC_Slider,
+                opt,
+                QStyle.SubControl.SC_SliderHandle,
+                self,
+            )
+            if groove.width() > 0 and not handle.contains(event.position().toPoint()):
+                target_val = self._value_from_x(event.position().x())
+                self._groove_dragging = True
+                self.setSliderDown(True)
+                self.setSliderPosition(target_val)
+                self.setValue(target_val)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._groove_dragging:
+            target_val = self._value_from_x(event.position().x())
+            self.setSliderPosition(target_val)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if (
+            self._groove_dragging
+            and event.button() == Qt.MouseButton.LeftButton
+        ):
+            self._groove_dragging = False
+            target_val = self._value_from_x(event.position().x())
+            self.setSliderPosition(target_val)
+            self.setValue(target_val)
+            self.setSliderDown(False)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def set_trim_range(self, in_ms: int | None, out_ms: int | None) -> None:
         """Update highlighted [in_ms, out_ms] bounds (0-based ms) and repaint."""
@@ -333,18 +410,15 @@ class UpdateDialog(QDialog):
 
         self.btn_skip_version = QPushButton(tr(lang, "btn_skip_version"))
         self.btn_skip_version.setProperty("variant", "tool")
-        self.btn_skip_version.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_skip_version.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self.btn_later = QPushButton(tr(lang, "btn_later"))
         self.btn_later.setProperty("variant", "tool")
-        self.btn_later.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_later.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self.btn_update_now = QPushButton(tr(lang, "btn_update_now"))
         self.btn_update_now.setProperty("variant", "primary")
         self.btn_update_now.setDefault(True)
-        self.btn_update_now.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_update_now.setCursor(Qt.CursorShape.PointingHandCursor)
 
         btn_row.addWidget(self.btn_skip_version)
@@ -413,12 +487,14 @@ class MainWindow(QMainWindow):
         open_url_fn: Callable[[str], bool] | None = None,
         language: str | None = None,
         discord_rpc: DiscordRpcClient | None = None,
+        delete_preset_confirm_fn: Callable[[str], bool] | None = None,
     ) -> None:
         super().__init__(parent)
         self._preset_store = preset_store if preset_store is not None else PresetStore()
         self._pipeline = pipeline if pipeline is not None else ExtractionPipeline()
         self._overwrite_confirm_fn = overwrite_confirm_fn
         self._unsaved_confirm_fn = unsaved_confirm_fn
+        self._delete_preset_confirm_fn = delete_preset_confirm_fn
         self._update_prefs = (
             update_prefs_store if update_prefs_store is not None else UpdatePrefsStore()
         )
@@ -453,6 +529,7 @@ class MainWindow(QMainWindow):
         self._trim_start_ms: int | None = None
         self._trim_end_ms: int | None = None
         self._has_unexported_edits: bool = False
+        self._has_unexported_extraction: bool = False
         self._last_export_dir: Path | None = None
         self._is_playing: bool = False
         self._at_eof: bool = False
@@ -1473,6 +1550,25 @@ class MainWindow(QMainWindow):
             panel = self._panel_for_widget(watched)
             if panel is not None and panel.isVisible():
                 self._set_active_panel(panel)
+                if QApplication.activePopupWidget() is None:
+                    focus = QApplication.focusWidget()
+                    if focus is not None and isinstance(
+                        focus,
+                        (QLineEdit, QPlainTextEdit, QTextEdit, QAbstractSpinBox, QComboBox),
+                    ):
+                        should_clear = self.settings_panel.isAncestorOf(focus) or (
+                            panel is self.monitor_panel
+                            and focus
+                            in (self.review_table.find_edit, self.review_table.replace_edit)
+                        )
+                        if (
+                            should_clear
+                            and watched is not focus
+                            and not focus.isAncestorOf(watched)
+                            and not watched.isAncestorOf(focus)
+                            and not bool(watched.focusPolicy() & Qt.FocusPolicy.ClickFocus)
+                        ):
+                            focus.clearFocus()
         return super().eventFilter(watched, event)
 
     def _on_toggle_settings(self, checked: bool) -> None:
@@ -1556,6 +1652,9 @@ class MainWindow(QMainWindow):
             if rel_ms is None
             else max(0, min(int(rel_ms), self._duration_ms))
         )
+        if self._duration_ms > 0 and val >= self._duration_ms:
+            self._set_status("status_trim_in_end")
+            return
         self._trim_start_ms = val
         if self._trim_end_ms is not None and self._trim_start_ms >= self._trim_end_ms:
             self._trim_end_ms = None
@@ -1597,7 +1696,12 @@ class MainWindow(QMainWindow):
         focus = QApplication.focusWidget()
         if focus is None:
             return False
-        if isinstance(focus, (QLineEdit, QPlainTextEdit, QTextEdit, QAbstractSpinBox, QComboBox)):
+        if isinstance(focus, QComboBox):
+            if focus.isEditable():
+                return True
+            view = focus.view()
+            return view is not None and view.isVisible()
+        if isinstance(focus, (QLineEdit, QPlainTextEdit, QTextEdit, QAbstractSpinBox)):
             return True
         if (
             isinstance(focus, QAbstractItemView)
@@ -1927,11 +2031,25 @@ class MainWindow(QMainWindow):
         self._refresh_presets(select_name=clean_name)
         return True
 
+    def _confirm_delete_preset(self, name: str) -> bool:
+        if self._delete_preset_confirm_fn is not None:
+            return bool(self._delete_preset_confirm_fn(name))
+        reply = QMessageBox.question(
+            self,
+            tr(self._lang, "dlg_delete_preset_title"),
+            tr(self._lang, "dlg_delete_preset_body", name=name),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return reply == QMessageBox.StandardButton.Yes
+
     def delete_current_preset(self) -> bool:
         """Delete the currently selected ROI preset."""
         if self.preset_combo.currentIndex() <= 0:
             return False
         name = self.preset_combo.currentText()
+        if not self._confirm_delete_preset(name):
+            return False
         try:
             deleted = self._preset_store.delete(name)
         except OSError as exc:
@@ -1954,6 +2072,7 @@ class MainWindow(QMainWindow):
         """Release previous episode's extracted events and thumbnails from memory."""
         self._extract_result = None
         self._has_unexported_edits = False
+        self._has_unexported_extraction = False
         self._last_export_dir = None
         self.review_table.set_frame_pts_ms(None)
         self.review_table.clear()
@@ -1993,6 +2112,8 @@ class MainWindow(QMainWindow):
             self.video_meta_badge.clear()
             self.video_meta_badge.setVisible(False)
             self.frame_slider.setRange(0, 0)
+            self.frame_slider.setSingleStep(1)
+            self.frame_slider.setPageStep(1000)
             self._update_time_label()
             self._set_status("status_open_video_failed")
             self._update_roi_label(self.roi_canvas.roi())
@@ -2008,9 +2129,8 @@ class MainWindow(QMainWindow):
         self._duration_ms = max(0, reader.metadata.duration_ms)
         self._current_frame_ms = self._start_pts_ms
         self._current_frame_index = 0
-        self.review_table.set_frame_step_ms(
-            max(1, round(1000.0 / max(1.0, float(reader.metadata.fps))))
-        )
+        frame_step_ms = max(1, round(1000.0 / max(1.0, float(reader.metadata.fps))))
+        self.review_table.set_frame_step_ms(frame_step_ms)
 
         self.video_name_label.setText(self._format_elided_filename(path.name))
         self.video_name_label.setToolTip(str(path))
@@ -2024,6 +2144,8 @@ class MainWindow(QMainWindow):
         self.frame_slider.blockSignals(True)
         try:
             self.frame_slider.setRange(0, self._duration_ms)
+            self.frame_slider.setSingleStep(frame_step_ms)
+            self.frame_slider.setPageStep(max(1000, self._duration_ms // 20))
             self.frame_slider.setValue(0)
         finally:
             self.frame_slider.blockSignals(False)
@@ -2539,6 +2661,7 @@ class MainWindow(QMainWindow):
         self._cleanup_worker()
         self._extract_result = result
         self._has_unexported_edits = False
+        self._has_unexported_extraction = bool(result.events)
         self.review_table.set_frame_pts_ms(result.frame_pts_ms)
         self.review_table.set_events(result.events)
         self.progress_bar.setValue(100)
@@ -2699,7 +2822,7 @@ class MainWindow(QMainWindow):
             worker.deleteLater()
 
     def _confirm_discard_unsaved_edits(self) -> bool:
-        if not self._has_unexported_edits:
+        if not (self._has_unexported_edits or self._has_unexported_extraction):
             return True
         if self._unsaved_confirm_fn is not None:
             return bool(self._unsaved_confirm_fn())
@@ -2809,6 +2932,7 @@ class MainWindow(QMainWindow):
 
         self.review_table.mark_clean()
         self._has_unexported_edits = False
+        self._has_unexported_extraction = False
         self._last_export_dir = out_dir
         self._update_controls_state()
         self._set_status("status_export_done", files=", ".join(p.name for p in targets))

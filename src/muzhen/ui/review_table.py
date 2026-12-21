@@ -39,7 +39,11 @@ from PySide6.QtWidgets import (
 )
 
 from muzhen.core.models import SubtitleEvent
-from muzhen.core.postprocess import text_similarity
+from muzhen.core.postprocess import (
+    _find_confusable_ascii_in_cjk,
+    _find_suspicious_chars,
+    text_similarity,
+)
 from muzhen.exporters.srt_exporter import format_srt_time
 from muzhen.ui.i18n import tr
 from muzhen.ui.icons import make_icon
@@ -88,6 +92,29 @@ def _decode_display_text(text: str) -> str:
     """Decode ``\\N`` markers back into real newlines for ``SubtitleEvent.text``."""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     return normalized.replace(r"\N", "\n")
+
+
+def _reevaluate_flag_after_bulk_replace(ev: SubtitleEvent) -> None:
+    """Preserve Low confidence flags while re-evaluating character flags after bulk replace."""
+    if not ev.flagged:
+        return
+    retained = [
+        part.strip()
+        for part in ev.flag_reason.split(";")
+        if part.strip() and part.strip().lower().startswith("low confidence")
+    ]
+    suspicious = _find_suspicious_chars(ev.text)
+    if suspicious:
+        retained.append(f"Suspicious chars: {''.join(suspicious)}")
+    confusable = [ch for ch in _find_confusable_ascii_in_cjk(ev.text) if ch not in suspicious]
+    if confusable:
+        retained.append(f"Confusable ASCII: {''.join(confusable)}")
+    if retained:
+        ev.flagged = True
+        ev.flag_reason = "; ".join(retained)
+    else:
+        ev.flagged = False
+        ev.flag_reason = ""
 
 
 class _CompactButton(QPushButton):
@@ -1427,9 +1454,7 @@ class ReviewTable(QWidget):
             for row_idx, master_idx, new_text, n_subs in pending:
                 ev = self._events[master_idx]
                 ev.text = new_text
-                if ev.flagged:
-                    ev.flagged = False
-                    ev.flag_reason = ""
+                _reevaluate_flag_after_bulk_replace(ev)
                 text_item = self.table.item(row_idx, _COL_TEXT)
                 if text_item is not None:
                     text_item.setText(_encode_display_text(new_text))

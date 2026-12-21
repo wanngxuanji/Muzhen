@@ -404,7 +404,12 @@ def test_main_window_custom_dir_ass_template_presets_scrubber_and_close_while_ru
 
     pipeline = ExtractionPipeline(ocr_engine=OcrEngine(ocr_callable=controllable_ocr))
     store = PresetStore(config_dir=tmp_path / "preset_cfg")
-    window = MainWindow(preset_store=store, pipeline=pipeline, language="en")
+    window = MainWindow(
+        preset_store=store,
+        pipeline=pipeline,
+        delete_preset_confirm_fn=lambda _name: True,
+        language="en",
+    )
     qtbot.addWidget(window)
     window.show()
     window.load_video(video_path)
@@ -559,7 +564,11 @@ def test_main_window_export_oserror_shows_warning_without_crashing(
             )
         )
     )
-    window = MainWindow(preset_store=PresetStore(config_dir=tmp_path / "cfg"), pipeline=pipeline)
+    window = MainWindow(
+        preset_store=PresetStore(config_dir=tmp_path / "cfg"),
+        pipeline=pipeline,
+        unsaved_confirm_fn=lambda: True,
+    )
     qtbot.addWidget(window)
     window.show()
     window.load_video(video_path)
@@ -1733,9 +1742,19 @@ def test_review_table_find_replace_all_undoable_and_template_style_selector(
         "药老大喝一声",
         "又是药老",
     ]
-    assert table.events()[2].flagged is False
+    assert table.events()[2].flagged is True
+    assert table.events()[2].flag_reason == "Low confidence"
     assert table.events()[3].flagged is False
+    assert table.events()[3].flag_reason == ""
     assert len(modified_calls) == 1
+
+    table.table.selectRow(2)
+    assert table.mark_selected_ok() is True
+    assert table.events()[2].flagged is False
+    assert table.events()[2].flag_reason == ""
+    assert table.undo() is True
+    assert table.events()[2].flagged is True
+    assert table.events()[2].flag_reason == "Low confidence"
 
     assert table.undo() is True
     assert [e.text for e in table.events()] == [
@@ -2417,6 +2436,7 @@ def test_roi_canvas_disabled_during_extraction_and_retiring_thread_recovery(
     window = MainWindow(
         preset_store=PresetStore(config_dir=tmp_path / "cfg"),
         pipeline=ExtractionPipeline(ocr_engine=OcrEngine(ocr_callable=slow_ocr)),
+        unsaved_confirm_fn=lambda: True,
         language="en",
     )
     qtbot.addWidget(window)
@@ -2496,7 +2516,12 @@ def test_test_current_frame_runs_asynchronously_and_preset_oserror_warns(
 
     store = PresetStore(config_dir=tmp_path / "cfg")
     pipeline = ExtractionPipeline(ocr_engine=OcrEngine(ocr_callable=blocking_ocr))
-    window = MainWindow(preset_store=store, pipeline=pipeline, language="en")
+    window = MainWindow(
+        preset_store=store,
+        pipeline=pipeline,
+        delete_preset_confirm_fn=lambda _name: True,
+        language="en",
+    )
     qtbot.addWidget(window)
     window.show()
     window.load_video(ep)
@@ -3422,6 +3447,7 @@ def test_minimum_size_hint_fits_1280x672_without_stylesheet_across_languages(
 def test_discord_rpc_settings_privacy_persistence_i18n_and_state_sync(
     qtbot, tmp_path: Path
 ):
+    from muzhen import __version__
     from muzhen.core.discord_rpc import DiscordRpcClient
     from muzhen.core.updater import UpdatePrefsStore
     from muzhen.ui.i18n import tr
@@ -3439,7 +3465,7 @@ def test_discord_rpc_settings_privacy_persistence_i18n_and_state_sync(
         )
     )
     rpc = DiscordRpcClient(
-        app_version="2.1.0",
+        app_version=__version__,
         transport_factory=lambda: None,
         reconnect_interval_sec=60.0,
     )
@@ -3518,6 +3544,407 @@ def test_discord_rpc_settings_privacy_persistence_i18n_and_state_sync(
     assert reloaded.chk_rpc_hide_filename.isChecked() is False
     assert reloaded.chk_rpc_show_github.isChecked() is False
     reloaded.close()
+
+
+def test_shortcuts_still_work_after_clicking_settings_combo_then_monitor(
+    qtbot, tmp_path: Path
+):
+    from PySide6.QtWidgets import QApplication
+    from muzhen import __version__
+    from muzhen.core.updater import UpdateInfo
+    from muzhen.ui.main_window import MainWindow, UpdateDialog
+
+    ep = tmp_path / "focus_trap_ep.mp4"
+    _make_synthetic_subtitle_mp4(ep, width=640, height=360, fps=25, duration_sec=2.0)
+
+    window = MainWindow(
+        preset_store=PresetStore(config_dir=tmp_path / "cfg"),
+        language="en",
+    )
+    qtbot.addWidget(window)
+    window.show()
+    window.activateWindow()
+    QApplication.processEvents()
+    window.load_video(ep)
+
+    assert window.roi_canvas.focusPolicy() == Qt.FocusPolicy.ClickFocus
+
+    info = UpdateInfo(
+        current_version=__version__,
+        latest_version="9.9.9",
+        tag_name="v9.9.9",
+        release_url="https://github.com/wanngxuanji/Muzhen/releases/tag/v9.9.9",
+        download_url="",
+        changelog="Release notes",
+        published_at="2026-12-21T00:00:00Z",
+    )
+    dlg = UpdateDialog(info, lang="en", parent=window)
+    qtbot.addWidget(dlg)
+    assert dlg.btn_skip_version.focusPolicy() == Qt.FocusPolicy.StrongFocus
+    assert dlg.btn_later.focusPolicy() == Qt.FocusPolicy.StrongFocus
+    assert dlg.btn_update_now.focusPolicy() == Qt.FocusPolicy.StrongFocus
+    dlg.close()
+
+    window.ocr_model_combo.setFocus()
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is window.ocr_model_combo
+    assert window._is_text_input_focused() is False
+
+    qtbot.mouseClick(window.roi_canvas, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is window.roi_canvas
+
+    qtbot.keyClick(window.roi_canvas, Qt.Key.Key_Space)
+    assert window._is_playing is True
+    qtbot.keyClick(window.roi_canvas, Qt.Key.Key_Space)
+    assert window._is_playing is False
+
+    before_ms = window._current_frame_ms
+    qtbot.keyClick(window.roi_canvas, Qt.Key.Key_Right)
+    assert window._current_frame_ms > before_ms
+
+    qtbot.keyClick(window.roi_canvas, Qt.Key.Key_I)
+    assert window._trim_start_ms == window._current_rel_ms()
+
+    window.spin_conf.setFocus()
+    QApplication.processEvents()
+    focus_spin = QApplication.focusWidget()
+    assert focus_spin is not None and window.settings_panel.isAncestorOf(focus_spin)
+    assert window._is_text_input_focused() is True
+
+    qtbot.mouseClick(window.btn_play_pause, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    focus_after_btn = QApplication.focusWidget()
+    assert focus_after_btn is None or not window.settings_panel.isAncestorOf(focus_after_btn)
+    if window._is_playing:
+        window.stop_playback()
+
+    before_spin_step = window._current_frame_ms
+    qtbot.keyClick(window, Qt.Key.Key_Right)
+    assert window._current_frame_ms > before_spin_step
+
+    window.btn_out_custom.setChecked(True)
+    window.custom_dir_edit.setFocus()
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is window.custom_dir_edit
+    assert window._is_text_input_focused() is True
+
+    qtbot.mouseClick(
+        window.monitor_panel,
+        Qt.MouseButton.LeftButton,
+        pos=QPoint(4, 4),
+    )
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is not window.custom_dir_edit
+
+    qtbot.keyClick(window, Qt.Key.Key_Space)
+    assert window._is_playing is True
+    qtbot.keyClick(window, Qt.Key.Key_Space)
+    assert window._is_playing is False
+
+    window.review_table.open_find_bar(focus_replace=False)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is window.review_table.find_edit
+    qtbot.mouseClick(
+        window.monitor_panel,
+        Qt.MouseButton.LeftButton,
+        pos=QPoint(4, 4),
+    )
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is not window.review_table.find_edit
+
+    window.close()
+
+
+def test_timeline_slider_groove_click_seeks_directly_to_clicked_ms(
+    qtbot, tmp_path: Path, monkeypatch
+):
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    from muzhen.ui.main_window import MainWindow, TrimRangeSlider
+
+    ep = tmp_path / "slider_seek_ep.mp4"
+    _make_synthetic_subtitle_mp4(ep, width=640, height=360, fps=25, duration_sec=2.0)
+
+    window = MainWindow(
+        preset_store=PresetStore(config_dir=tmp_path / "cfg"),
+        language="en",
+    )
+    qtbot.addWidget(window)
+    window.resize(1440, 720)
+    window.show()
+    window.workbench_splitter.setSizes([260, 760, 420])
+    QApplication.processEvents()
+    window.load_video(ep)
+    QApplication.processEvents()
+
+    assert window.frame_slider.hasTracking() is False
+    assert window.frame_slider.singleStep() == 40
+    assert window.frame_slider.pageStep() >= 1000
+    assert window.frame_slider.width() >= 120
+
+    mid_pt = QPoint(window.frame_slider.width() // 2, window.frame_slider.height() // 2)
+    qtbot.mouseClick(window.frame_slider, Qt.MouseButton.LeftButton, pos=mid_pt)
+    QApplication.processEvents()
+    expected_mid = window._duration_ms // 2
+    assert abs(window.frame_slider.value() - expected_mid) <= 200
+    assert abs(window._current_rel_ms() - expected_mid) <= 200
+
+    slider = TrimRangeSlider(Qt.Orientation.Horizontal)
+    qtbot.addWidget(slider)
+    slider.setTracking(False)
+    slider.setRange(0, 60000)
+    slider.setPageStep(max(1000, 60000 // 20))
+    slider.resize(400, 24)
+    slider.show()
+    QApplication.processEvents()
+
+    assert slider.pageStep() == 3000
+
+    moved_values: list[int] = []
+    slider.sliderMoved.connect(moved_values.append)
+
+    pt_mid = QPoint(slider.width() // 2, slider.height() // 2)
+    pt_three_quarter = QPoint((slider.width() * 3) // 4, slider.height() // 2)
+    pt_quarter = QPoint(slider.width() // 4, slider.height() // 2)
+
+    qtbot.mousePress(slider, Qt.MouseButton.LeftButton, pos=pt_mid)
+    assert abs(slider.value() - 30000) <= 2500
+    assert slider.isSliderDown() is True
+    pressed_val = slider.value()
+
+    qtbot.mouseMove(slider, pos=pt_three_quarter)
+    assert abs(slider.sliderPosition() - 45000) <= 2500
+    assert slider.value() == pressed_val
+    assert moved_values and abs(moved_values[-1] - 45000) <= 2500
+
+    qtbot.mouseRelease(slider, Qt.MouseButton.LeftButton, pos=pt_three_quarter)
+    assert abs(slider.value() - 45000) <= 2500
+    assert slider.isSliderDown() is False
+    after_release = slider.value()
+
+    qtbot.mouseClick(slider, Qt.MouseButton.RightButton, pos=pt_quarter)
+    assert slider.value() == after_release
+
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_args, **_kwargs: None)
+    window.load_video(tmp_path / "does_not_exist.mp4")
+    assert window.frame_slider.maximum() == 0
+    assert window.frame_slider.singleStep() == 1
+    assert window.frame_slider.pageStep() == 1000
+
+    slider.close()
+    window.close()
+
+
+def test_set_trim_in_rejects_end_of_video_timestamp(qtbot, tmp_path: Path):
+    from muzhen.ui.i18n import tr
+    from muzhen.ui.main_window import MainWindow
+
+    ep = tmp_path / "trim_end_ep.mp4"
+    _make_synthetic_subtitle_mp4(ep, width=640, height=360, fps=25, duration_sec=1.2)
+
+    window = MainWindow(
+        preset_store=PresetStore(config_dir=tmp_path / "cfg"),
+        language="en",
+    )
+    qtbot.addWidget(window)
+    window.show()
+    window.load_video(ep)
+    assert window._duration_ms > 0
+
+    window.set_trim_in(window._duration_ms)
+    assert window._trim_start_ms is None
+    assert window.status_label.text() == tr(window.active_language(), "status_trim_in_end")
+
+    for lang_code in ("vi", "zh", "en"):
+        window.set_language(lang_code, persist=False)
+        assert window.status_label.text() == tr(lang_code, "status_trim_in_end")
+
+    window.set_trim_in(window._duration_ms + 500)
+    assert window._trim_start_ms is None
+    window.close()
+
+
+def test_delete_preset_requires_confirmation_and_cancels_when_declined(
+    qtbot, tmp_path: Path
+):
+    from muzhen.ui.main_window import MainWindow
+
+    store = PresetStore(config_dir=tmp_path / "cfg")
+    confirm_calls: list[str] = []
+    allow_delete = {"value": False}
+
+    def fake_confirm(name: str) -> bool:
+        confirm_calls.append(name)
+        return allow_delete["value"]
+
+    window = MainWindow(
+        preset_store=store,
+        delete_preset_confirm_fn=fake_confirm,
+        language="en",
+    )
+    qtbot.addWidget(window)
+    window.show()
+
+    assert window.save_preset("GuardPreset") is True
+    assert "GuardPreset" in store.list_names()
+    assert window.preset_combo.currentText() == "GuardPreset"
+
+    allow_delete["value"] = False
+    assert window.delete_current_preset() is False
+    assert confirm_calls == ["GuardPreset"]
+    assert "GuardPreset" in store.list_names()
+    assert window.preset_combo.currentText() == "GuardPreset"
+
+    allow_delete["value"] = True
+    assert window.delete_current_preset() is True
+    assert confirm_calls == ["GuardPreset", "GuardPreset"]
+    assert "GuardPreset" not in store.list_names()
+    assert window.preset_combo.currentIndex() == 0
+
+    window.close()
+
+
+def test_unexported_fresh_extraction_prompts_before_close_without_breaking_undo_clean_dirty_flag(
+    qtbot, tmp_path: Path
+):
+    from muzhen.ui.main_window import MainWindow
+
+    ep = tmp_path / "unexported_ep.mp4"
+    _make_synthetic_subtitle_mp4(
+        ep,
+        width=640,
+        height=360,
+        fps=25,
+        duration_sec=1.0,
+        cues=((200, 800, "未导出测试"),),
+    )
+
+    fake_ocr = OcrEngine(
+        ocr_callable=lambda _img: (
+            [[[[0, 0], [80, 0], [80, 24], [0, 24]], "未导出测试", 0.95]],
+            [0.01],
+        )
+    )
+    prompts: list[bool] = []
+    allow_discard = {"value": False}
+
+    def fake_unsaved_confirm() -> bool:
+        prompts.append(True)
+        return allow_discard["value"]
+
+    window = MainWindow(
+        preset_store=PresetStore(config_dir=tmp_path / "cfg"),
+        pipeline=ExtractionPipeline(ocr_engine=fake_ocr),
+        unsaved_confirm_fn=fake_unsaved_confirm,
+        language="en",
+    )
+    qtbot.addWidget(window)
+    window.show()
+    window.load_video(ep)
+    window.roi_canvas.set_roi(RoiRect(0.10, 0.72, 0.80, 0.22))
+
+    window.btn_start.click()
+    qtbot.waitUntil(lambda: window.btn_export.isEnabled(), timeout=10000)
+
+    assert len(window.review_table.events()) > 0
+    assert window._has_unexported_edits is False
+    assert window._has_unexported_extraction is True
+    assert window.review_table.is_dirty() is False
+
+    window.close()
+    assert len(prompts) == 1
+    assert window.isVisible() is True
+
+    text_item = window.review_table.table.item(0, 4)
+    assert text_item is not None
+    text_item.setText("临时修改")
+    assert window.review_table.is_dirty() is True
+    assert window._has_unexported_edits is True
+
+    assert window.review_table.undo() is True
+    assert window.review_table.is_dirty() is False
+    assert window._has_unexported_edits is False
+    assert window._has_unexported_extraction is True
+
+    window.close()
+    assert len(prompts) == 2
+    assert window.isVisible() is True
+
+    assert window.export_subtitles() is True
+    assert window._has_unexported_extraction is False
+    assert window._has_unexported_edits is False
+    assert window.review_table.is_dirty() is False
+
+    window.close()
+    assert len(prompts) == 2
+    assert window.isVisible() is False
+
+
+def test_review_table_find_replace_all_preserves_low_confidence_compound_flags(qtbot):
+    from muzhen.ui.review_table import ReviewTable
+
+    table = ReviewTable()
+    qtbot.addWidget(table)
+    table.resize(960, 440)
+    table.show()
+
+    thumb = _make_png_bytes((100, 180, 220))
+    table.set_events(
+        [
+            SubtitleEvent(
+                1,
+                100,
+                900,
+                "+字键",
+                0.72,
+                True,
+                thumb,
+                "Low confidence (0.72); Confusable ASCII: +",
+            ),
+            SubtitleEvent(
+                2,
+                1000,
+                1800,
+                "+字键",
+                0.98,
+                True,
+                thumb,
+                "Confusable ASCII: +",
+            ),
+            SubtitleEvent(
+                3,
+                2000,
+                2800,
+                "+字键§",
+                0.96,
+                True,
+                thumb,
+                "Suspicious chars: §; Confusable ASCII: +",
+            ),
+        ]
+    )
+
+    replaced = table.replace_all("+", "十")
+    assert replaced == 3
+
+    ev0, ev1, ev2 = table.events()
+    assert ev0.text == "十字键"
+    assert ev0.flagged is True
+    assert ev0.flag_reason == "Low confidence (0.72)"
+
+    assert ev1.text == "十字键"
+    assert ev1.flagged is False
+    assert ev1.flag_reason == ""
+
+    assert ev2.text == "十字键§"
+    assert ev2.flagged is True
+    assert ev2.flag_reason == "Suspicious chars: §"
+
+    table.table.selectRow(0)
+    assert table.mark_selected_ok() is True
+    assert table.events()[0].flagged is False
+    assert table.events()[0].flag_reason == ""
+
 
 
 
