@@ -442,6 +442,10 @@ def test_io_write_error_deactivates_audio_instead_of_stalling_clock(
         assert player.start(sound_mp4, 0) is True
         player._feed_timer.stop()
         sink3 = created_sinks[-1]
+        sink3.error_state = QAudio.Error.UnderrunError
+        player._feed_audio()
+        assert player.is_active is True
+
         sink3.error_state = QAudio.Error.IOError
         with caplog.at_level(logging.WARNING, logger="muzhen.core.audio_player"):
             player._feed_audio()
@@ -479,6 +483,21 @@ def test_io_write_error_deactivates_audio_instead_of_stalling_clock(
         assert player.is_active is False
         assert player.playback_pts_ms() is None
         assert any(record.levelno >= logging.WARNING for record in caplog.records)
+
+        def _failing_initial_sink(device, fmt, parent=None):
+            sink = _ControllableAudioSink(device, fmt, parent)
+            sink.write_return = -1
+            created_sinks.append(sink)
+            return sink
+
+        monkeypatch.setattr(ap_mod, "QAudioSink", _failing_initial_sink)
+        caplog.clear()
+        clock[0] = 600.0
+        with caplog.at_level(logging.WARNING, logger="muzhen.core.audio_player"):
+            assert player.start(sound_mp4, 0) is False
+        assert player.is_active is False
+        assert player._feed_timer.isActive() is False
+        assert player.playback_pts_ms() is None
     finally:
         player.stop()
 
@@ -524,6 +543,46 @@ def test_feed_audio_aligns_writes_to_frame_size_and_requeues_partial_write(qtbot
 
     delivered = b"".join(payload[:ret] for payload, ret in sink.write_log)
     assert delivered == expected
+
+    sink.write_log.clear()
+    sink.free_bytes = 10
+    sink.partial_write_limit = 3
+    odd_partial_expected = bytes(range(100, 116))
+    with player._cond:
+        player._queue.append(odd_partial_expected)
+        player._queued_bytes = len(odd_partial_expected)
+        player._decoder_eof = False
+
+    for _ in range(12):
+        if not player._queue and not player._pending_chunk:
+            break
+        player._feed_audio()
+        if len(sink.write_log) == 1:
+            sink.partial_write_limit = None
+
+    assert not player._queue
+    assert player._pending_chunk == odd_partial_expected[-1:]
+    assert sink.write_log[0][1] == 3
+    for payload, _ret in sink.write_log:
+        assert len(payload) % 4 == 0
+        assert len(payload) <= 8
+    odd_delivered = b"".join(payload[:ret] for payload, ret in sink.write_log)
+    assert odd_delivered + player._pending_chunk == odd_partial_expected
+
+    tail_bytes = bytes(range(116, 119))
+    with player._cond:
+        player._queue.append(tail_bytes)
+        player._queued_bytes = len(tail_bytes)
+    player._feed_audio()
+    assert not player._queue
+    assert player._pending_chunk == b""
+    for payload, _ret in sink.write_log:
+        assert len(payload) % 4 == 0
+        assert len(payload) <= 8
+    assert (
+        b"".join(payload[:ret] for payload, ret in sink.write_log)
+        == odd_partial_expected + tail_bytes
+    )
 
     sink.write_log.clear()
     sink.free_bytes = sink.bufferSize()

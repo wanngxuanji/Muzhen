@@ -56,14 +56,16 @@ def is_safe_update_url(url: str) -> bool:
     """Return True only for HTTPS URLs on allowlisted GitHub hosts without credentials."""
     if not isinstance(url, str):
         return False
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
-        return False
-    cleaned = url.strip()
+    cleaned = url.strip(" ")
     if not cleaned:
         return False
-    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned):
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
         return False
-    parsed = urllib.parse.urlsplit(cleaned)
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+        port = parsed.port
+    except ValueError:
+        return False
     if parsed.scheme.lower() != "https":
         return False
     if parsed.username is not None or parsed.password is not None:
@@ -71,13 +73,34 @@ def is_safe_update_url(url: str) -> bool:
     hostname = parsed.hostname
     if hostname is None or hostname.lower() not in _ALLOWED_UPDATE_HOSTS:
         return False
-    try:
-        port = parsed.port
-    except ValueError:
-        return False
     if port not in (None, 443):
         return False
     return True
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validate every redirect hop against the GitHub HTTPS allowlist before connecting."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        try:
+            resolved_url = urllib.parse.urljoin(req.full_url, newurl)
+        except ValueError as exc:
+            raise ValueError(f"Unsafe redirect update URL: {newurl!r}") from exc
+        if not is_safe_update_url(resolved_url):
+            raise ValueError(f"Unsafe redirect update URL: {resolved_url!r}")
+        return super().redirect_request(req, fp, code, msg, headers, resolved_url)
+
+
+_STDLIB_URLOPEN = urllib.request.urlopen
+_SAFE_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
 
 
 def parse_semver_key(
@@ -131,7 +154,7 @@ def is_newer_version(latest: str, current: str) -> bool:
 def select_release_download_url(assets: list[dict[str, Any]], fallback_url: str) -> str:
     """Select the safest matching release ZIP download URL or a validated fallback URL."""
     safe_fallback = (
-        fallback_url.strip() if is_safe_update_url(fallback_url) else RELEASES_PAGE_URL
+        fallback_url.strip(" ") if is_safe_update_url(fallback_url) else RELEASES_PAGE_URL
     )
     any_zip_url: str | None = None
     for asset in assets:
@@ -141,9 +164,9 @@ def select_release_download_url(assets: list[dict[str, Any]], fallback_url: str)
         raw_url = asset.get("browser_download_url")
         if not isinstance(raw_name, str) or not isinstance(raw_url, str):
             continue
-        url = raw_url.strip()
-        if not url or not is_safe_update_url(url):
+        if not is_safe_update_url(raw_url):
             continue
+        url = raw_url.strip(" ")
         name_lower = raw_name.strip().lower()
         if name_lower.startswith("muzhen") and name_lower.endswith("-win64-portable.zip"):
             return url
@@ -162,13 +185,18 @@ def check_for_updates(
     if not is_safe_update_url(api_url):
         raise ValueError(f"Unsafe update API URL: {api_url!r}")
     request = urllib.request.Request(
-        api_url.strip(),
+        api_url.strip(" "),
         headers={
             "Accept": "application/vnd.github+json",
             "User-Agent": f"Muzhen/{current_version}",
         },
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    open_fn = (
+        _SAFE_OPENER.open
+        if urllib.request.urlopen is _STDLIB_URLOPEN
+        else urllib.request.urlopen
+    )
+    with open_fn(request, timeout=timeout) as response:
         geturl = getattr(response, "geturl", None)
         if callable(geturl):
             final_url = geturl()
@@ -194,7 +222,7 @@ def check_for_updates(
 
     raw_html_url = payload.get("html_url")
     release_url = (
-        raw_html_url.strip()
+        raw_html_url.strip(" ")
         if isinstance(raw_html_url, str) and is_safe_update_url(raw_html_url)
         else RELEASES_PAGE_URL
     )
@@ -252,10 +280,10 @@ class UpdatePrefsStore:
     def _read_prefs_with_state(
         self, *, strict_oserror: bool = False
     ) -> tuple[dict[str, Any], bytes | None]:
-        if not self.path.exists():
-            return {}, None
         try:
             raw_bytes = self.path.read_bytes()
+        except FileNotFoundError:
+            return {}, None
         except OSError as exc:
             logger.warning("Failed to read update prefs file %s: %s", self.path, exc)
             if strict_oserror:

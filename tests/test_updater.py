@@ -349,6 +349,11 @@ def test_check_for_updates_rejects_non_https_and_untrusted_download_urls(
         "https://github.com/wanngxuanji/Muzhen\r\n",
         "https://github.com/wanngxuanji/Muzhen\r\nX-Injected: 1",
         "https://github.com/wanngxuanji/Muzhen with space",
+        "https://[invalid",
+        "https://[::1]/",
+        "https://github.com./",
+        "https://github.com\\@evil.example/a",
+        "\xa0https://github.com/a",
     )
     for url in unsafe_urls:
         assert updater.is_safe_update_url(url) is False
@@ -451,6 +456,64 @@ def test_check_for_updates_rejects_non_https_and_untrusted_download_urls(
 
     assert select_release_download_url([], "https://evil.example/bad") == RELEASES_PAGE_URL
 
+    payload_malformed_ipv6 = {
+        "tag_name": "v2.2.0",
+        "draft": False,
+        "prerelease": False,
+        "html_url": "https://[invalid",
+        "assets": [
+            {
+                "name": "Muzhen-v2.2.0-win64-portable.zip",
+                "browser_download_url": "https://[invalid",
+            },
+        ],
+    }
+    monkeypatch.setattr(
+        updater.urllib.request,
+        "urlopen",
+        lambda _req, timeout=0.0: _FakeHttpResponse(payload_malformed_ipv6),
+    )
+    info_ipv6 = check_for_updates("2.0.0")
+    assert info_ipv6 is not None
+    assert info_ipv6.release_url == RELEASES_PAGE_URL
+    assert info_ipv6.download_url == RELEASES_PAGE_URL
+
+
+def test_safe_redirect_handler_validates_hops_before_connecting() -> None:
+    handler = updater._SafeRedirectHandler()
+    base_req = Request(RELEASES_API_URL, headers={"User-Agent": "Muzhen/2.2.0"})
+
+    allowed_abs = "https://objects.githubusercontent.com/github-production-release-asset/1/Muzhen.zip"
+    redirected_abs = handler.redirect_request(
+        base_req, None, 302, "Found", {}, allowed_abs
+    )
+    assert redirected_abs is not None
+    assert redirected_abs.full_url == allowed_abs
+
+    redirected_rel = handler.redirect_request(
+        base_req, None, 301, "Moved Permanently", {}, "/repos/wanngxuanji/Muzhen/releases/123"
+    )
+    assert redirected_rel is not None
+    assert redirected_rel.full_url == "https://api.github.com/repos/wanngxuanji/Muzhen/releases/123"
+
+    for bad_target in (
+        "http://github.com/wanngxuanji/Muzhen/releases",
+        "https://evil.example/payload.zip",
+        "file:///C:/Windows/win.ini",
+        "//evil.example/payload.zip",
+        "https://[invalid",
+    ):
+        with pytest.raises(ValueError):
+            handler.redirect_request(base_req, None, 302, "Found", {}, bad_target)
+
+    redirect_handlers = [
+        h
+        for h in updater._SAFE_OPENER.handlers
+        if isinstance(h, updater.urllib.request.HTTPRedirectHandler)
+    ]
+    assert len(redirect_handlers) == 1
+    assert isinstance(redirect_handlers[0], updater._SafeRedirectHandler)
+
 
 def test_is_newer_version_treats_final_release_as_newer_than_prerelease() -> None:
     assert is_newer_version("2.2.0", "2.2.0-rc1") is True
@@ -461,6 +524,8 @@ def test_is_newer_version_treats_final_release_as_newer_than_prerelease() -> Non
     assert is_newer_version("2.0.0-beta.1", "2.0.0") is False
     assert is_newer_version("2.2.0+build.2", "2.2.0+build.1") is False
     assert is_newer_version("2.2.0-rc.1+build.2", "2.2.0-rc.1+build.1") is False
+    assert is_newer_version("1.0.0-alpha", "1.0.0-1") is True
+    assert is_newer_version("1.0.0-1", "1.0.0-alpha") is False
     assert parse_semver("2.2.0-rc.10+build.9") == (2, 2, 0)
     assert updater.parse_semver_key("2.2.0") > updater.parse_semver_key("2.2.0-rc1")
 
@@ -520,6 +585,12 @@ def test_update_prefs_store_atomic_failure_and_corrupt_backup(
     assert backup_path.read_bytes() == non_dict_raw
     assert store.get_skipped_version() == "v2.3.0"
 
+    invalid_utf8_raw = b"\xff\xfe"
+    prefs_path.write_bytes(invalid_utf8_raw)
+    store.set_language("en")
+    assert backup_path.read_bytes() == invalid_utf8_raw
+    assert store.get_language() == "en"
+
     store.set_language("vi")
     store.set_skipped_version("v2.1.0")
     store.set_discord_rpc_enabled(False)
@@ -532,6 +603,7 @@ def test_update_prefs_store_atomic_failure_and_corrupt_backup(
         return orig_read_bytes(self)
 
     monkeypatch.setattr(Path, "read_bytes", _failing_read_bytes)
+    assert store.get_language() == "auto"
     with pytest.raises(PermissionError):
         store.set_language("zh")
     with pytest.raises(PermissionError):
