@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from fractions import Fraction
+import logging
 import math
 from pathlib import Path
 import threading
@@ -12,7 +13,9 @@ import time
 import av
 import av.error
 from PySide6.QtCore import QIODevice, QObject, QTimer, Slot
-from PySide6.QtMultimedia import QAudioDevice, QAudioFormat, QAudioSink, QMediaDevices
+from PySide6.QtMultimedia import QAudio, QAudioDevice, QAudioFormat, QAudioSink, QMediaDevices
+
+logger = logging.getLogger(__name__)
 
 _SEEK_BACKWARD_MARGIN_MS = 500
 _FEED_INTERVAL_MS = 15
@@ -20,6 +23,7 @@ _MAX_QUEUE_SECONDS = 1.5
 _BUFFER_SECONDS = 0.25
 _MAX_PREPEND_SILENCE_MS = 500
 _PREBUFFER_WAIT_SEC = 0.08
+_STALL_TIMEOUT_SEC = 1.5
 
 
 def _select_audio_format(
@@ -74,6 +78,7 @@ class AudioPreviewPlayer(QObject):
         self._feed_timer.timeout.connect(self._feed_audio)
 
         self._cond = threading.Condition()
+        self._session_id: int = 0
         self._queue: deque[bytes] = deque()
         self._queued_bytes: int = 0
         self._max_queue_bytes: int = 0
@@ -85,8 +90,11 @@ class AudioPreviewPlayer(QObject):
 
         self._audio_origin_ms: int = 0
         self._wall_start: float = 0.0
+        self._last_progress_wall: float = 0.0
+        self._last_processed_us: int = 0
         self._eof_drain_pts_ms: int | None = None
         self._eof_drain_wall: float = 0.0
+        self._bytes_per_frame: int = 4
         self._bytes_per_sec: int = 192000
 
     @property
@@ -130,17 +138,20 @@ class AudioPreviewPlayer(QObject):
         audio_stream = container.streams.audio[0]
         bytes_per_frame = channels * bytes_per_sample
         bytes_per_sec = sample_rate * bytes_per_frame
+        self._bytes_per_frame = bytes_per_frame
         self._bytes_per_sec = bytes_per_sec
         self._max_queue_bytes = max(bytes_per_frame * 1024, int(bytes_per_sec * _MAX_QUEUE_SECONDS))
 
         self._stop_event = threading.Event()
         self._first_chunk_event = threading.Event()
         with self._cond:
+            self._session_id += 1
+            session_id = self._session_id
             self._queue.clear()
             self._queued_bytes = 0
             self._decoder_eof = False
+            self._audio_origin_ms = int(start_raw_ms)
         self._pending_chunk = b""
-        self._audio_origin_ms = int(start_raw_ms)
         self._eof_drain_pts_ms = None
         self._eof_drain_wall = 0.0
 
@@ -156,6 +167,7 @@ class AudioPreviewPlayer(QObject):
                 bytes_per_frame,
                 self._stop_event,
                 self._first_chunk_event,
+                session_id,
             ),
             name="muzhen-audio-decode",
             daemon=True,
@@ -163,7 +175,8 @@ class AudioPreviewPlayer(QObject):
         self._decoder_thread = thread
         try:
             thread.start()
-        except Exception:
+        except Exception as exc:
+            logger.warning("Failed to start audio decode thread: %s", exc)
             container.close()
             self._decoder_thread = None
             return False
@@ -171,7 +184,11 @@ class AudioPreviewPlayer(QObject):
         self._first_chunk_event.wait(timeout=_PREBUFFER_WAIT_SEC)
 
         with self._cond:
-            empty_and_done = self._decoder_eof and self._queued_bytes == 0
+            empty_and_done = (
+                session_id == self._session_id
+                and self._decoder_eof
+                and self._queued_bytes == 0
+            )
         if empty_and_done:
             self.stop()
             return False
@@ -181,7 +198,8 @@ class AudioPreviewPlayer(QObject):
             sink.setBufferSize(max(bytes_per_frame * 512, int(bytes_per_sec * _BUFFER_SECONDS)))
             sink.setVolume(0.0 if self._muted else 1.0)
             io_dev = sink.start()
-        except Exception:
+        except Exception as exc:
+            logger.warning("Failed to initialize audio output sink: %s", exc)
             self.stop()
             return False
 
@@ -195,9 +213,12 @@ class AudioPreviewPlayer(QObject):
         self._io_device = io_dev
         self._active = True
         self._wall_start = time.monotonic()
+        self._last_progress_wall = self._wall_start
+        self._last_processed_us = 0
         self._feed_audio()
-        self._feed_timer.start()
-        return True
+        if self._active:
+            self._feed_timer.start()
+        return self._active
 
     def stop(self) -> None:
         """Stop audio output, join decoder thread, and release container handle."""
@@ -207,6 +228,10 @@ class AudioPreviewPlayer(QObject):
         self._active = False
         self._stop_event.set()
         with self._cond:
+            self._session_id += 1
+            self._queue.clear()
+            self._queued_bytes = 0
+            self._decoder_eof = False
             self._cond.notify_all()
 
         sink = self._sink
@@ -238,70 +263,124 @@ class AudioPreviewPlayer(QObject):
         if self._eof_drain_pts_ms is not None:
             elapsed_ms = int((time.monotonic() - self._eof_drain_wall) * 1000.0)
             return self._eof_drain_pts_ms + max(0, elapsed_ms)
+        with self._cond:
+            origin_ms = self._audio_origin_ms
         processed_us = int(self._sink.processedUSecs())
         if processed_us > 0:
-            return self._audio_origin_ms + (processed_us // 1000)
+            return origin_ms + (processed_us // 1000)
         elapsed_ms = int((time.monotonic() - self._wall_start) * 1000.0)
-        return self._audio_origin_ms + max(0, elapsed_ms)
+        return origin_ms + max(0, elapsed_ms)
 
     @Slot()
     def _feed_audio(self) -> None:
         if not self._active or self._sink is None or self._io_device is None:
             return
+
+        error_fn = getattr(self._sink, "error", None)
+        if callable(error_fn):
+            err = error_fn()
+            if err not in (QAudio.Error.NoError, QAudio.Error.UnderrunError):
+                logger.warning("Audio sink reported fatal error: %s", err)
+                self.stop()
+                return
+
+        now = time.monotonic()
+        processed_us = int(self._sink.processedUSecs())
+        if processed_us > self._last_processed_us:
+            self._last_processed_us = processed_us
+            self._last_progress_wall = now
+
+        frame_size = max(1, self._bytes_per_frame)
         free = int(self._sink.bytesFree())
-        if free <= 0:
+        aligned_free = (free // frame_size) * frame_size
+        if aligned_free <= 0:
+            if (now - self._last_progress_wall) >= _STALL_TIMEOUT_SEC:
+                logger.warning(
+                    "Audio sink stalled with no free buffer for %.2fs; deactivating audio",
+                    now - self._last_progress_wall,
+                )
+                self.stop()
             return
 
+        remaining = aligned_free
         to_write = bytearray()
         if self._pending_chunk:
-            take = min(free, len(self._pending_chunk))
+            take = min(remaining, len(self._pending_chunk))
             to_write.extend(self._pending_chunk[:take])
             self._pending_chunk = self._pending_chunk[take:]
-            free -= take
+            remaining -= take
 
-        if free > 0:
+        if remaining > 0:
             with self._cond:
-                while free > 0 and self._queue:
+                while remaining > 0 and self._queue:
                     chunk = self._queue.popleft()
                     self._queued_bytes = max(0, self._queued_bytes - len(chunk))
-                    if len(chunk) <= free:
+                    if len(chunk) <= remaining:
                         to_write.extend(chunk)
-                        free -= len(chunk)
+                        remaining -= len(chunk)
                     else:
-                        to_write.extend(chunk[:free])
-                        self._pending_chunk = chunk[free:]
-                        free = 0
+                        to_write.extend(chunk[:remaining])
+                        self._pending_chunk = chunk[remaining:]
+                        remaining = 0
                 if self._queued_bytes < self._max_queue_bytes:
                     self._cond.notify_all()
                 drained = self._decoder_eof and not self._queue and not self._pending_chunk
         else:
             drained = False
 
-        if to_write:
-            written = int(self._io_device.write(bytes(to_write)))
-            if 0 <= written < len(to_write):
-                self._pending_chunk = bytes(to_write[written:]) + self._pending_chunk
+        aligned_len = (len(to_write) // frame_size) * frame_size
+        if aligned_len < len(to_write):
+            if not drained:
+                self._pending_chunk = bytes(to_write[aligned_len:]) + self._pending_chunk
+
+        if aligned_len > 0:
+            payload = bytes(to_write[:aligned_len])
+            try:
+                written = int(self._io_device.write(payload))
+            except (RuntimeError, OSError) as exc:
+                logger.warning("Audio output write failed with exception: %s", exc)
+                self.stop()
+                return
+            if written < 0:
+                logger.warning("Audio output write failed (returned %d); deactivating audio", written)
+                self.stop()
+                return
+            if written == 0:
+                self._pending_chunk = payload + self._pending_chunk
+                if (now - self._last_progress_wall) >= _STALL_TIMEOUT_SEC:
+                    logger.warning(
+                        "Audio output accepted 0 bytes for %.2fs; deactivating audio",
+                        now - self._last_progress_wall,
+                    )
+                    self.stop()
+                return
+            if written < len(payload):
+                self._pending_chunk = payload[written:] + self._pending_chunk
+            self._last_progress_wall = now
         elif drained and self._eof_drain_pts_ms is None:
             if int(self._sink.bytesFree()) >= int(self._sink.bufferSize()):
-                processed_us = int(self._sink.processedUSecs())
-                self._eof_drain_pts_ms = self._audio_origin_ms + (processed_us // 1000)
-                self._eof_drain_wall = time.monotonic()
+                with self._cond:
+                    origin_ms = self._audio_origin_ms
+                self._eof_drain_pts_ms = origin_ms + (processed_us // 1000)
+                self._eof_drain_wall = now
 
     def _enqueue_pcm(
         self,
         pcm: bytes,
         stop_event: threading.Event,
         first_chunk_event: threading.Event,
+        session_id: int,
     ) -> bool:
         if not pcm:
             return True
         with self._cond:
             while (
                 not stop_event.is_set()
+                and session_id == self._session_id
                 and self._queued_bytes >= self._max_queue_bytes
             ):
                 self._cond.wait(timeout=0.05)
-            if stop_event.is_set():
+            if stop_event.is_set() or session_id != self._session_id:
                 return False
             self._queue.append(pcm)
             self._queued_bytes += len(pcm)
@@ -319,6 +398,7 @@ class AudioPreviewPlayer(QObject):
         bytes_per_frame: int,
         stop_event: threading.Event,
         first_chunk_event: threading.Event,
+        session_id: int,
     ) -> None:
         try:
             tb = (
@@ -344,6 +424,13 @@ class AudioPreviewPlayer(QObject):
             )
             have_origin = False
             cursor_ms: float = float(seek_ms)
+
+            def _set_origin(origin_ms: int) -> bool:
+                with self._cond:
+                    if stop_event.is_set() or session_id != self._session_id:
+                        return False
+                    self._audio_origin_ms = origin_ms
+                    return True
 
             def _handle_resampled(
                 resampled_frames: list[av.AudioFrame],
@@ -371,18 +458,23 @@ class AudioPreviewPlayer(QObject):
                                 max(0, int(round(skip_ms * sample_rate / 1000.0))),
                             )
                             pcm = pcm[skip_samples * bytes_per_frame :]
-                            self._audio_origin_ms = start_raw_ms
+                            if not _set_origin(start_raw_ms):
+                                return False
                         else:
                             gap_ms = int(round(local_cursor - float(start_raw_ms)))
                             if 0 < gap_ms <= _MAX_PREPEND_SILENCE_MS:
                                 pad_samples = int(round(gap_ms * sample_rate / 1000.0))
                                 pcm = bytes(pad_samples * bytes_per_frame) + pcm
-                                self._audio_origin_ms = start_raw_ms
+                                if not _set_origin(start_raw_ms):
+                                    return False
                             else:
-                                self._audio_origin_ms = int(round(local_cursor))
+                                if not _set_origin(int(round(local_cursor))):
+                                    return False
                         have_origin = True
                     local_cursor = end_ms
-                    if pcm and not self._enqueue_pcm(pcm, stop_event, first_chunk_event):
+                    if pcm and not self._enqueue_pcm(
+                        pcm, stop_event, first_chunk_event, session_id
+                    ):
                         return False
                 return True
 
@@ -405,14 +497,16 @@ class AudioPreviewPlayer(QObject):
                 flushed = resampler.resample(None)
                 if flushed:
                     _handle_resampled(flushed, cursor_ms)
-        except Exception:
-            pass
+        except Exception as exc:
+            if not stop_event.is_set():
+                logger.warning("Audio decode worker failed: %s", exc)
         finally:
             try:
                 container.close()
             except Exception:
                 pass
             with self._cond:
-                self._decoder_eof = True
-                self._cond.notify_all()
+                if session_id == self._session_id:
+                    self._decoder_eof = True
+                    self._cond.notify_all()
             first_chunk_event.set()

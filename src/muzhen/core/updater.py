@@ -4,20 +4,34 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import tempfile
 from typing import Any
+import urllib.parse
 import urllib.request
 
 from muzhen.core import paths as runtime_paths
+
+logger = logging.getLogger(__name__)
 
 GITHUB_REPO = "wanngxuanji/Muzhen"
 RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
 
 _SEMVER_CORE_RE = re.compile(r"^\d+(?:\.\d+){0,2}$")
+_MAX_RESPONSE_BYTES = 1_048_576
+_ALLOWED_UPDATE_HOSTS: frozenset[str] = frozenset(
+    {
+        "github.com",
+        "api.github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,27 +52,87 @@ def _normalize_version_tag(version: str) -> str:
     return cleaned
 
 
-def parse_semver(version: str) -> tuple[int, int, int]:
+def is_safe_update_url(url: str) -> bool:
+    """Return True only for HTTPS URLs on allowlisted GitHub hosts without credentials."""
+    if not isinstance(url, str):
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        return False
+    cleaned = url.strip()
+    if not cleaned:
+        return False
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return False
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    hostname = parsed.hostname
+    if hostname is None or hostname.lower() not in _ALLOWED_UPDATE_HOSTS:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port not in (None, 443):
+        return False
+    return True
+
+
+def parse_semver_key(
+    version: str,
+) -> tuple[int, int, int, int, tuple[tuple[int, int | str], ...]]:
+    """Parse SemVer 2.0.0 ordering key where final releases sort above pre-releases."""
     if not isinstance(version, str):
         raise ValueError("Version must be a string")
     normalized = _normalize_version_tag(version)
-    core = re.split(r"[-+]", normalized, maxsplit=1)[0]
+    without_build = normalized.split("+", 1)[0]
+    if "-" in without_build:
+        core, prerelease = without_build.split("-", 1)
+    else:
+        core, prerelease = without_build, None
     if not _SEMVER_CORE_RE.fullmatch(core):
         raise ValueError(f"Invalid semantic version: {version!r}")
     parts = [int(part) for part in core.split(".")]
     while len(parts) < 3:
         parts.append(0)
-    return (parts[0], parts[1], parts[2])
+    major, minor, patch = parts[0], parts[1], parts[2]
+    if prerelease is None:
+        return (major, minor, patch, 1, ())
+    if not prerelease:
+        raise ValueError(f"Invalid semantic version prerelease: {version!r}")
+    identifiers = prerelease.split(".")
+    encoded: list[tuple[int, int | str]] = []
+    for ident in identifiers:
+        if not ident:
+            raise ValueError(f"Invalid semantic version prerelease: {version!r}")
+        if ident.isascii() and ident.isdigit():
+            encoded.append((0, int(ident)))
+        else:
+            encoded.append((1, ident))
+    return (major, minor, patch, 0, tuple(encoded))
+
+
+def parse_semver(version: str) -> tuple[int, int, int]:
+    """Parse major, minor, patch numeric tuple from a semantic version string."""
+    major, minor, patch, _, _ = parse_semver_key(version)
+    return (major, minor, patch)
 
 
 def is_newer_version(latest: str, current: str) -> bool:
+    """Return True when ``latest`` has strictly higher SemVer precedence than ``current``."""
     try:
-        return parse_semver(latest) > parse_semver(current)
+        return parse_semver_key(latest) > parse_semver_key(current)
     except ValueError:
         return False
 
 
 def select_release_download_url(assets: list[dict[str, Any]], fallback_url: str) -> str:
+    """Select the safest matching release ZIP download URL or a validated fallback URL."""
+    safe_fallback = (
+        fallback_url.strip() if is_safe_update_url(fallback_url) else RELEASES_PAGE_URL
+    )
     any_zip_url: str | None = None
     for asset in assets:
         if not isinstance(asset, dict):
@@ -68,14 +142,14 @@ def select_release_download_url(assets: list[dict[str, Any]], fallback_url: str)
         if not isinstance(raw_name, str) or not isinstance(raw_url, str):
             continue
         url = raw_url.strip()
-        if not url:
+        if not url or not is_safe_update_url(url):
             continue
         name_lower = raw_name.strip().lower()
         if name_lower.startswith("muzhen") and name_lower.endswith("-win64-portable.zip"):
             return url
         if any_zip_url is None and name_lower.endswith(".zip"):
             any_zip_url = url
-    return any_zip_url or fallback_url
+    return any_zip_url or safe_fallback
 
 
 def check_for_updates(
@@ -84,15 +158,26 @@ def check_for_updates(
     timeout: float = 4.5,
     api_url: str = RELEASES_API_URL,
 ) -> UpdateInfo | None:
+    """Query GitHub Releases API over HTTPS and return validated update metadata if newer."""
+    if not is_safe_update_url(api_url):
+        raise ValueError(f"Unsafe update API URL: {api_url!r}")
     request = urllib.request.Request(
-        api_url,
+        api_url.strip(),
         headers={
             "Accept": "application/vnd.github+json",
             "User-Agent": f"Muzhen/{current_version}",
         },
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
-        payload = json.loads(response.read().decode("utf-8"))
+        geturl = getattr(response, "geturl", None)
+        if callable(geturl):
+            final_url = geturl()
+            if not is_safe_update_url(final_url):
+                raise ValueError(f"Unsafe update redirect URL: {final_url!r}")
+        raw_bytes = response.read(_MAX_RESPONSE_BYTES + 1)
+        if len(raw_bytes) > _MAX_RESPONSE_BYTES:
+            raise ValueError("Update metadata response exceeded maximum size")
+        payload = json.loads(raw_bytes.decode("utf-8"))
 
     if not isinstance(payload, dict):
         return None
@@ -110,12 +195,14 @@ def check_for_updates(
     raw_html_url = payload.get("html_url")
     release_url = (
         raw_html_url.strip()
-        if isinstance(raw_html_url, str) and raw_html_url.strip()
+        if isinstance(raw_html_url, str) and is_safe_update_url(raw_html_url)
         else RELEASES_PAGE_URL
     )
     raw_assets = payload.get("assets")
     assets = raw_assets if isinstance(raw_assets, list) else []
     download_url = select_release_download_url(assets, release_url)
+    if not is_safe_update_url(download_url):
+        download_url = release_url
     changelog = str(payload.get("body") or "").strip()
     published_at = str(payload.get("published_at") or "").strip()
 
@@ -141,41 +228,73 @@ class UpdatePrefsStore:
             else runtime_paths.get_app_data_dir(create=False) / "update_prefs.json"
         )
 
-    def _read_prefs(self) -> dict[str, Any]:
-        if not self.path.exists():
-            return {}
-        try:
-            raw = self.path.read_text(encoding="utf-8")
-            if not raw.strip():
-                return {}
-            data = json.loads(raw)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            return {}
-        if not isinstance(data, dict):
-            return {}
-        return dict(data)
-
-    def _write_prefs(self, data: dict[str, Any]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(data, ensure_ascii=False, indent=2)
+    def _write_bytes_atomic(self, target_path: Path, payload: bytes) -> None:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(
-            dir=self.path.parent,
-            prefix=f".{self.path.name}.",
+            dir=target_path.parent,
+            prefix=f".{target_path.name}.",
             suffix=".tmp",
         )
         tmp_path = Path(tmp_name)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            with os.fdopen(fd, "wb") as fh:
                 fh.write(payload)
                 fh.flush()
                 os.fsync(fh.fileno())
-            os.replace(tmp_path, self.path)
+            os.replace(tmp_path, target_path)
         except BaseException:
             try:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
             raise
+
+    def _read_prefs_with_state(
+        self, *, strict_oserror: bool = False
+    ) -> tuple[dict[str, Any], bytes | None]:
+        if not self.path.exists():
+            return {}, None
+        try:
+            raw_bytes = self.path.read_bytes()
+        except OSError as exc:
+            logger.warning("Failed to read update prefs file %s: %s", self.path, exc)
+            if strict_oserror:
+                raise
+            return {}, None
+        try:
+            raw = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            logger.warning("Failed to decode update prefs file %s: %s", self.path, exc)
+            return {}, raw_bytes
+        if not raw.strip():
+            return {}, None
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            logger.warning("Corrupt update prefs JSON in %s: %s", self.path, exc)
+            return {}, raw_bytes
+        if not isinstance(data, dict):
+            logger.warning(
+                "Invalid update prefs payload in %s: expected JSON object", self.path
+            )
+            return {}, raw_bytes
+        return dict(data), None
+
+    def _read_prefs(self) -> dict[str, Any]:
+        data, _ = self._read_prefs_with_state(strict_oserror=False)
+        return data
+
+    def _write_prefs(self, data: dict[str, Any]) -> None:
+        payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+        self._write_bytes_atomic(self.path, payload)
+
+    def _update_pref(self, key: str, value: Any) -> None:
+        data, corrupt_bytes = self._read_prefs_with_state(strict_oserror=True)
+        if corrupt_bytes is not None:
+            backup_path = self.path.with_name(f"{self.path.name}.corrupt")
+            self._write_bytes_atomic(backup_path, corrupt_bytes)
+        data[key] = value
+        self._write_prefs(data)
 
     def get_skipped_version(self) -> str | None:
         data = self._read_prefs()
@@ -190,9 +309,7 @@ class UpdatePrefsStore:
             if isinstance(tag_name, str) and tag_name.strip()
             else None
         )
-        data = self._read_prefs()
-        data["skipped_version"] = normalized
-        self._write_prefs(data)
+        self._update_pref("skipped_version", normalized)
 
     def get_language(self) -> str:
         data = self._read_prefs()
@@ -207,9 +324,7 @@ class UpdatePrefsStore:
         normalized = code.strip().lower() if isinstance(code, str) else "auto"
         if normalized not in _VALID_LANGUAGE_PREFS:
             normalized = "auto"
-        data = self._read_prefs()
-        data["language"] = normalized
-        self._write_prefs(data)
+        self._update_pref("language", normalized)
 
     def _get_bool_pref(self, key: str, default: bool) -> bool:
         data = self._read_prefs()
@@ -219,9 +334,7 @@ class UpdatePrefsStore:
         return default
 
     def _set_bool_pref(self, key: str, value: bool) -> None:
-        data = self._read_prefs()
-        data[key] = bool(value)
-        self._write_prefs(data)
+        self._update_pref(key, bool(value))
 
     def get_discord_rpc_enabled(self) -> bool:
         return self._get_bool_pref("discord_rpc_enabled", True)

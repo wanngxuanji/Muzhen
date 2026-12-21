@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+import urllib.error
 from urllib.request import Request
 
 import pytest
@@ -22,11 +23,32 @@ from muzhen.core.updater import (
 
 
 class _FakeHttpResponse:
-    def __init__(self, payload: Any) -> None:
-        self._raw = json.dumps(payload).encode("utf-8")
+    def __init__(
+        self,
+        payload: Any,
+        *,
+        raw_bytes: bytes | None = None,
+        final_url: str | None = None,
+    ) -> None:
+        self._raw = (
+            raw_bytes
+            if raw_bytes is not None
+            else json.dumps(payload).encode("utf-8")
+        )
+        self._offset = 0
+        self._final_url = final_url
 
-    def read(self) -> bytes:
-        return self._raw
+    def geturl(self) -> str:
+        return self._final_url or RELEASES_API_URL
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            chunk = self._raw[self._offset :]
+            self._offset = len(self._raw)
+            return chunk
+        chunk = self._raw[self._offset : self._offset + size]
+        self._offset += len(chunk)
+        return chunk
 
     def __enter__(self) -> _FakeHttpResponse:
         return self
@@ -296,3 +318,240 @@ def test_update_prefs_store_persists_discord_rpc_flags_and_preserves_other_keys(
     assert reloaded.get_discord_rpc_enabled() is True
     assert reloaded.get_discord_rpc_hide_filename() is True
     assert reloaded.get_discord_rpc_show_github_button() is True
+
+
+def test_check_for_updates_rejects_non_https_and_untrusted_download_urls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    safe_urls = (
+        "https://github.com/wanngxuanji/Muzhen/releases",
+        "  https://github.com/wanngxuanji/Muzhen/releases  ",
+        "https://api.github.com/repos/wanngxuanji/Muzhen/releases/latest",
+        "https://objects.githubusercontent.com/github-production-release-asset/1/Muzhen.zip",
+        "https://release-assets.githubusercontent.com/assets/Muzhen.zip",
+        "https://github-releases.githubusercontent.com/1/Muzhen.zip",
+        "https://github.com:443/wanngxuanji/Muzhen/releases",
+    )
+    for url in safe_urls:
+        assert updater.is_safe_update_url(url) is True
+
+    unsafe_urls = (
+        "",
+        "   ",
+        "file:///C:/Windows/System32/calc.exe",
+        "http://github.com/wanngxuanji/Muzhen/releases",
+        "javascript:alert(1)",
+        "https://evil.example/payload.zip",
+        "https://github.com.evil.com/payload.zip",
+        "https://user@github.com/wanngxuanji/Muzhen",
+        "https://user:pass@github.com/wanngxuanji/Muzhen",
+        "https://github.com:8443/wanngxuanji/Muzhen",
+        "https://github.com/wanngxuanji/Muzhen\r\n",
+        "https://github.com/wanngxuanji/Muzhen\r\nX-Injected: 1",
+        "https://github.com/wanngxuanji/Muzhen with space",
+    )
+    for url in unsafe_urls:
+        assert updater.is_safe_update_url(url) is False
+    assert updater.is_safe_update_url(None) is False
+
+    def _forbidden_urlopen(request: Request, timeout: float = 0.0) -> _FakeHttpResponse:
+        raise AssertionError(f"urlopen must not be called for {request.full_url!r}")
+
+    monkeypatch.setattr(updater.urllib.request, "urlopen", _forbidden_urlopen)
+    for bad_api in (
+        "http://api.github.com/repos/wanngxuanji/Muzhen/releases/latest",
+        "file:///C:/Windows/win.ini",
+        "https://evil.example/releases/latest",
+    ):
+        with pytest.raises(ValueError):
+            check_for_updates("2.0.0", api_url=bad_api)
+
+    monkeypatch.setattr(
+        updater.urllib.request,
+        "urlopen",
+        lambda _req, timeout=0.0: _FakeHttpResponse(
+            {"tag_name": "v2.2.0"},
+            final_url="https://evil.example/redirected",
+        ),
+    )
+    with pytest.raises(ValueError):
+        check_for_updates("2.0.0")
+
+    oversized = b" " * (1_048_576 + 1)
+    monkeypatch.setattr(
+        updater.urllib.request,
+        "urlopen",
+        lambda _req, timeout=0.0: _FakeHttpResponse(None, raw_bytes=oversized),
+    )
+    with pytest.raises(ValueError):
+        check_for_updates("2.0.0")
+
+    safe_asset_url = "https://objects.githubusercontent.com/github-production-release-asset/safe.zip"
+    payload_mixed = {
+        "tag_name": "v2.2.0",
+        "draft": False,
+        "prerelease": False,
+        "html_url": "file:///C:/Windows/System32/calc.exe",
+        "body": "Security release",
+        "published_at": "2026-12-21T00:00:00Z",
+        "assets": [
+            {
+                "name": "Muzhen-v2.2.0-win64-portable.zip",
+                "browser_download_url": "https://evil.example/payload.zip",
+            },
+            {
+                "name": "http-bundle.zip",
+                "browser_download_url": "http://github.com/wanngxuanji/Muzhen/releases/download/v2.2.0/http-bundle.zip",
+            },
+            {
+                "name": "file-bundle.zip",
+                "browser_download_url": "file:///C:/evil.zip",
+            },
+            {
+                "name": "safe-bundle.zip",
+                "browser_download_url": safe_asset_url,
+            },
+        ],
+    }
+    monkeypatch.setattr(
+        updater.urllib.request,
+        "urlopen",
+        lambda _req, timeout=0.0: _FakeHttpResponse(payload_mixed),
+    )
+    info = check_for_updates("2.0.0")
+    assert info is not None
+    assert info.release_url == RELEASES_PAGE_URL
+    assert info.download_url == safe_asset_url
+
+    payload_all_unsafe = {
+        "tag_name": "v2.2.0",
+        "draft": False,
+        "prerelease": False,
+        "html_url": "http://github.com/wanngxuanji/Muzhen/releases/tag/v2.2.0",
+        "assets": [
+            {
+                "name": "Muzhen-v2.2.0-win64-portable.zip",
+                "browser_download_url": "file:///C:/payload.zip",
+            },
+            {
+                "name": "other.zip",
+                "browser_download_url": "https://evil.example/payload.zip",
+            },
+        ],
+    }
+    monkeypatch.setattr(
+        updater.urllib.request,
+        "urlopen",
+        lambda _req, timeout=0.0: _FakeHttpResponse(payload_all_unsafe),
+    )
+    info_fallback = check_for_updates("2.0.0")
+    assert info_fallback is not None
+    assert info_fallback.release_url == RELEASES_PAGE_URL
+    assert info_fallback.download_url == RELEASES_PAGE_URL
+
+    assert select_release_download_url([], "https://evil.example/bad") == RELEASES_PAGE_URL
+
+
+def test_is_newer_version_treats_final_release_as_newer_than_prerelease() -> None:
+    assert is_newer_version("2.2.0", "2.2.0-rc1") is True
+    assert is_newer_version("2.2.0-rc1", "2.2.0") is False
+    assert is_newer_version("2.2.0-rc.10", "2.2.0-rc.2") is True
+    assert is_newer_version("2.2.0-rc.2", "2.2.0-rc.10") is False
+    assert is_newer_version("2.1.0-beta.1", "2.0.0") is True
+    assert is_newer_version("2.0.0-beta.1", "2.0.0") is False
+    assert is_newer_version("2.2.0+build.2", "2.2.0+build.1") is False
+    assert is_newer_version("2.2.0-rc.1+build.2", "2.2.0-rc.1+build.1") is False
+    assert parse_semver("2.2.0-rc.10+build.9") == (2, 2, 0)
+    assert updater.parse_semver_key("2.2.0") > updater.parse_semver_key("2.2.0-rc1")
+
+    for bad in ("2.2.0-", "2.2.0-rc..1", "2.2.0-.rc", "2.2.0-rc.", "2.2.0-+build"):
+        with pytest.raises(ValueError):
+            updater.parse_semver_key(bad)
+        with pytest.raises(ValueError):
+            parse_semver(bad)
+
+
+def test_check_for_updates_handles_network_error_and_non_dict_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _raise_url_error(_req: Request, timeout: float = 0.0) -> _FakeHttpResponse:
+        raise urllib.error.URLError("network unreachable")
+
+    monkeypatch.setattr(updater.urllib.request, "urlopen", _raise_url_error)
+    with pytest.raises(urllib.error.URLError):
+        check_for_updates("2.0.0")
+
+    monkeypatch.setattr(
+        updater.urllib.request,
+        "urlopen",
+        lambda _req, timeout=0.0: _FakeHttpResponse(["list"]),
+    )
+    assert check_for_updates("2.0.0") is None
+
+    monkeypatch.setattr(
+        updater.urllib.request,
+        "urlopen",
+        lambda _req, timeout=0.0: _FakeHttpResponse(None, raw_bytes=b"{malformed"),
+    )
+    with pytest.raises(json.JSONDecodeError):
+        check_for_updates("2.0.0")
+
+
+def test_update_prefs_store_atomic_failure_and_corrupt_backup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prefs_path = tmp_path / "prefs" / "update_prefs.json"
+    prefs_path.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_raw = b"{corrupt json bytes"
+    prefs_path.write_bytes(corrupt_raw)
+
+    store = UpdatePrefsStore(prefs_path)
+    store.set_language("vi")
+
+    backup_path = prefs_path.with_name("update_prefs.json.corrupt")
+    assert backup_path.exists()
+    assert backup_path.read_bytes() == corrupt_raw
+    assert store.get_language() == "vi"
+
+    non_dict_raw = b'["not", "a", "dict"]'
+    prefs_path.write_bytes(non_dict_raw)
+    store.set_skipped_version("v2.3.0")
+    assert backup_path.read_bytes() == non_dict_raw
+    assert store.get_skipped_version() == "v2.3.0"
+
+    store.set_language("vi")
+    store.set_skipped_version("v2.1.0")
+    store.set_discord_rpc_enabled(False)
+
+    orig_read_bytes = Path.read_bytes
+
+    def _failing_read_bytes(self: Path) -> bytes:
+        if self == prefs_path:
+            raise PermissionError("transient lock")
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _failing_read_bytes)
+    with pytest.raises(PermissionError):
+        store.set_language("zh")
+    with pytest.raises(PermissionError):
+        store.set_skipped_version("v2.9.0")
+    with pytest.raises(PermissionError):
+        store.set_discord_rpc_enabled(True)
+
+    monkeypatch.setattr(Path, "read_bytes", orig_read_bytes)
+    assert store.get_language() == "vi"
+    assert store.get_skipped_version() == "v2.1.0"
+    assert store.get_discord_rpc_enabled() is False
+
+    def _failing_replace(src: Any, dst: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(updater.os, "replace", _failing_replace)
+    with pytest.raises(OSError):
+        store.set_language("en")
+
+    assert list(prefs_path.parent.glob("*.tmp")) == []
+    assert store.get_language() == "vi"
+    assert store.get_skipped_version() == "v2.1.0"
+    assert store.get_discord_rpc_enabled() is False
