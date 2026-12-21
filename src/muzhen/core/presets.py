@@ -6,11 +6,11 @@ import json
 import logging
 import math
 import os
-import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from muzhen.core import paths as runtime_paths
+from muzhen.core.fs_utils import write_bytes_atomic
 from muzhen.core.models import RoiRect
 
 logger = logging.getLogger(__name__)
@@ -43,27 +43,6 @@ class PresetStore:
     def __init__(self, config_dir: Path | None = None) -> None:
         self.config_dir = Path(config_dir) if config_dir is not None else _default_config_dir()
         self.presets_path = self.config_dir / "presets.json"
-
-    def _write_bytes_atomic(self, target_path: Path, payload: bytes) -> None:
-        self.config_dir.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(
-            dir=self.config_dir,
-            prefix=f".{target_path.name}.",
-            suffix=".tmp",
-        )
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(payload)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_path, target_path)
-        except BaseException:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
 
     def _read_all_with_state(self, *, strict_oserror: bool = False) -> tuple[dict[str, dict], bytes | None]:
         if not self.presets_path.exists():
@@ -98,7 +77,7 @@ class PresetStore:
 
     def _write_all(self, data: dict[str, dict]) -> None:
         payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
-        self._write_bytes_atomic(self.presets_path, payload)
+        write_bytes_atomic(self.presets_path, payload)
 
     def list_names(self) -> list[str]:
         """Return saved preset names."""
@@ -168,7 +147,7 @@ class PresetStore:
         data, corrupt_bytes = self._read_all_with_state(strict_oserror=True)
         if corrupt_bytes is not None:
             backup_path = self.presets_path.with_name(f"{self.presets_path.name}.corrupt")
-            self._write_bytes_atomic(backup_path, corrupt_bytes)
+            write_bytes_atomic(backup_path, corrupt_bytes)
         data[preset.name] = asdict(preset)
         self._write_all(data)
 

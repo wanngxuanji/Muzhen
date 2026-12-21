@@ -4,18 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
-import logging
-import os
 from pathlib import Path
 import re
-import tempfile
 from typing import Any
 import urllib.parse
 import urllib.request
 
 from muzhen.core import paths as runtime_paths
-
-logger = logging.getLogger(__name__)
+from muzhen.core.settings import AppSettingsStore
 
 GITHUB_REPO = "wanngxuanji/Muzhen"
 RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -245,147 +241,14 @@ def check_for_updates(
     )
 
 
-_VALID_LANGUAGE_PREFS: tuple[str, ...] = ("auto", "en", "vi", "zh")
+class UpdatePrefsStore(AppSettingsStore):
+    """Backward-compatible single-file preference store backed by ``update_prefs.json``."""
 
-
-class UpdatePrefsStore:
     def __init__(self, path: Path | None = None) -> None:
-        self.path = (
+        resolved = (
             Path(path)
             if path is not None
             else runtime_paths.get_app_data_dir(create=False) / "update_prefs.json"
         )
-
-    def _write_bytes_atomic(self, target_path: Path, payload: bytes) -> None:
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(
-            dir=target_path.parent,
-            prefix=f".{target_path.name}.",
-            suffix=".tmp",
-        )
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(payload)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_path, target_path)
-        except BaseException:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-
-    def _read_prefs_with_state(
-        self, *, strict_oserror: bool = False
-    ) -> tuple[dict[str, Any], bytes | None]:
-        try:
-            raw_bytes = self.path.read_bytes()
-        except FileNotFoundError:
-            return {}, None
-        except OSError as exc:
-            logger.warning("Failed to read update prefs file %s: %s", self.path, exc)
-            if strict_oserror:
-                raise
-            return {}, None
-        try:
-            raw = raw_bytes.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            logger.warning("Failed to decode update prefs file %s: %s", self.path, exc)
-            return {}, raw_bytes
-        if not raw.strip():
-            return {}, None
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            logger.warning("Corrupt update prefs JSON in %s: %s", self.path, exc)
-            return {}, raw_bytes
-        if not isinstance(data, dict):
-            logger.warning(
-                "Invalid update prefs payload in %s: expected JSON object", self.path
-            )
-            return {}, raw_bytes
-        return dict(data), None
-
-    def _read_prefs(self) -> dict[str, Any]:
-        data, _ = self._read_prefs_with_state(strict_oserror=False)
-        return data
-
-    def _write_prefs(self, data: dict[str, Any]) -> None:
-        payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
-        self._write_bytes_atomic(self.path, payload)
-
-    def _update_pref(self, key: str, value: Any) -> None:
-        data, corrupt_bytes = self._read_prefs_with_state(strict_oserror=True)
-        if corrupt_bytes is not None:
-            backup_path = self.path.with_name(f"{self.path.name}.corrupt")
-            self._write_bytes_atomic(backup_path, corrupt_bytes)
-        data[key] = value
-        self._write_prefs(data)
-
-    def get_skipped_version(self) -> str | None:
-        data = self._read_prefs()
-        skipped = data.get("skipped_version")
-        if isinstance(skipped, str) and skipped.strip():
-            return skipped.strip()
-        return None
-
-    def set_skipped_version(self, tag_name: str | None) -> None:
-        normalized = (
-            tag_name.strip()
-            if isinstance(tag_name, str) and tag_name.strip()
-            else None
-        )
-        self._update_pref("skipped_version", normalized)
-
-    def get_language(self) -> str:
-        data = self._read_prefs()
-        raw = data.get("language")
-        if isinstance(raw, str):
-            normalized = raw.strip().lower()
-            if normalized in _VALID_LANGUAGE_PREFS:
-                return normalized
-        return "auto"
-
-    def set_language(self, code: str) -> None:
-        normalized = code.strip().lower() if isinstance(code, str) else "auto"
-        if normalized not in _VALID_LANGUAGE_PREFS:
-            normalized = "auto"
-        self._update_pref("language", normalized)
-
-    def _get_bool_pref(self, key: str, default: bool) -> bool:
-        data = self._read_prefs()
-        val = data.get(key)
-        if isinstance(val, bool):
-            return val
-        return default
-
-    def _set_bool_pref(self, key: str, value: bool) -> None:
-        self._update_pref(key, bool(value))
-
-    def get_discord_rpc_enabled(self) -> bool:
-        return self._get_bool_pref("discord_rpc_enabled", True)
-
-    def set_discord_rpc_enabled(self, enabled: bool) -> None:
-        self._set_bool_pref("discord_rpc_enabled", enabled)
-
-    def get_discord_rpc_hide_filename(self) -> bool:
-        return self._get_bool_pref("discord_rpc_hide_filename", True)
-
-    def set_discord_rpc_hide_filename(self, hide_filename: bool) -> None:
-        self._set_bool_pref("discord_rpc_hide_filename", hide_filename)
-
-    def get_discord_rpc_show_github_button(self) -> bool:
-        return self._get_bool_pref("discord_rpc_show_github_button", True)
-
-    def set_discord_rpc_show_github_button(self, show_button: bool) -> None:
-        self._set_bool_pref("discord_rpc_show_github_button", show_button)
-
-    def is_version_skipped(self, tag_name: str) -> bool:
-        if not isinstance(tag_name, str) or not tag_name.strip():
-            return False
-        skipped = self.get_skipped_version()
-        if not skipped:
-            return False
-        return _normalize_version_tag(skipped).lower() == _normalize_version_tag(tag_name).lower()
+        super().__init__(resolved, legacy_path=None)
+        self._legacy_path = None

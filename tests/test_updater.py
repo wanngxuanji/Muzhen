@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 import urllib.error
@@ -9,6 +10,7 @@ from urllib.request import Request
 import pytest
 
 from muzhen.core import updater
+from muzhen.core.settings import AppSettingsStore
 from muzhen.core.updater import (
     GITHUB_REPO,
     RELEASES_API_URL,
@@ -237,6 +239,7 @@ def test_update_prefs_store_persists_skipped_version_atomically(
 
     monkeypatch.setenv("MUZHEN_DATA_DIR", str(tmp_path / "appdata"))
     default_store = UpdatePrefsStore()
+    assert issubclass(UpdatePrefsStore, AppSettingsStore)
     assert default_store.path == tmp_path / "appdata" / "update_prefs.json"
     assert not (tmp_path / "appdata").exists()
 
@@ -619,7 +622,7 @@ def test_update_prefs_store_atomic_failure_and_corrupt_backup(
     def _failing_replace(src: Any, dst: Any) -> None:
         raise OSError("disk full")
 
-    monkeypatch.setattr(updater.os, "replace", _failing_replace)
+    monkeypatch.setattr(os, "replace", _failing_replace)
     with pytest.raises(OSError):
         store.set_language("en")
 

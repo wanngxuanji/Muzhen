@@ -6,10 +6,9 @@ from bisect import bisect_left
 from collections.abc import Sequence
 from dataclasses import replace
 import os
-from pathlib import Path
 import re
-import tempfile
 
+from muzhen.core.fs_utils import write_text_atomic
 from muzhen.core.models import SubtitleEvent
 
 _ASS_ESCAPE_RE = re.compile(r"\\([Nnh])")
@@ -142,38 +141,3 @@ def sanitize_ass_dialogue_text(text: str) -> str:
         safe = _ASS_ESCAPE_RE.sub("\\\\\u200b\\1", safe)
         escaped_lines.append(safe)
     return r"\N".join(escaped_lines)
-
-
-def write_text_atomic(
-    path: Path,
-    content: str,
-    *,
-    encoding: str = "utf-8",
-    newline: str = "\n",
-) -> None:
-    """Write text atomically via a same-directory temp file, fsync, and os.replace."""
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding=encoding,
-            newline=newline,
-            dir=target.parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as fh:
-            tmp_path = Path(fh.name)
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, target)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
