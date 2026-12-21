@@ -175,3 +175,10 @@ def test_app_smoke_test_flag_boots_and_exits_zero(
     app = QApplication.instance()
     assert isinstance(app, QApplication)
     assert len(app.styleSheet().strip()) > 200
+
+
+def test_pytest_isolates_app_data_dir_from_host_localappdata() -> None:
+    from muzhen.core import paths
+
+    data_dir = paths.get_app_data_dir(create=False)
+    assert "muzhen_test_appdata" in str(data_dir).lower()

@@ -19,6 +19,7 @@ EX/
 Ex/
 
 # Large video assets & generated subtitle outputs
+Resource/
 assets/*.mp4
 assets/*.mkv
 assets/*.avi
@@ -31,4 +32,5 @@ assets/**/*.ts
 assets/**/*.webm
 *.ass
 *.srt
+*.vtt
 !tests/fixtures/**

@@ -1,9 +1,18 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import QApplication
+
+
+@pytest.fixture(autouse=True)
+def _isolate_app_data_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MUZHEN_DATA_DIR", str(tmp_path / "muzhen_test_appdata"))
 
 
 @pytest.fixture(autouse=True)

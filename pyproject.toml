@@ -57,3 +57,4 @@ muzhen = ["ui/assets/*.svg", "ui/assets/*.ico", "ui/assets/*.png"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["integration: tests that load real RapidOCR ONNX models or network resources"]

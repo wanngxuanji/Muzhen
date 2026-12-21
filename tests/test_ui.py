@@ -447,6 +447,7 @@ def test_main_window_custom_dir_ass_template_presets_scrubber_and_close_while_ru
     assert window._preview_reader is None
     assert window.current_result is None
 
+    monkeypatch.delenv("MUZHEN_DATA_DIR", raising=False)
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "isolated_appdata"))
     monkeypatch.setattr(QApplication, "exec", lambda _self: 0)
     before_widgets = set(QApplication.topLevelWidgets())
