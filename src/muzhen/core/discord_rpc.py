@@ -14,6 +14,8 @@ import time
 from typing import Any, Protocol
 import uuid
 
+from muzhen import __version__
+
 DISCORD_CLIENT_ID = "1575985722450518016"
 DISCORD_LARGE_IMAGE_KEY = "muzhen_logo"
 DISCORD_GITHUB_BUTTON_LABEL = "View on GitHub"
@@ -27,6 +29,7 @@ _OP_PONG = 4
 
 _MAX_FIELD_LEN = 128
 _MAX_PAYLOAD_BYTES = 1024 * 1024
+_MAX_CONSECUTIVE_PINGS = 8
 _DEFAULT_PROGRESS_THROTTLE_SEC = 15.0
 _DEFAULT_RECONNECT_INTERVAL_SEC = 15.0
 
@@ -46,30 +49,39 @@ class DiscordIpcTransport(Protocol):
 
 class _WindowsPipeTransport:
     def __init__(self, pipe_path: str) -> None:
+        self._lock = threading.Lock()
+        self._closed = False
         self._handle = open(pipe_path, "r+b", buffering=0)
 
     def write(self, data: bytes) -> None:
+        handle = self._handle
         view = memoryview(data)
         total = 0
         while total < len(view):
-            written = self._handle.write(view[total:])
+            written = handle.write(view[total:])
             if not written:
                 raise OSError("Discord IPC pipe closed during write")
             total += written
 
     def read_exact(self, count: int) -> bytes:
+        handle = self._handle
         chunks = bytearray()
         while len(chunks) < count:
-            part = self._handle.read(count - len(chunks))
+            part = handle.read(count - len(chunks))
             if not part:
                 raise OSError("Discord IPC pipe closed during read")
             chunks.extend(part)
         return bytes(chunks)
 
     def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            handle = self._handle
         try:
-            self._handle.close()
-        except OSError:
+            handle.close()
+        except (OSError, ValueError):
             pass
 
 
@@ -82,6 +94,8 @@ class _UnixSocketTransport:
         except BaseException:
             sock.close()
             raise
+        self._lock = threading.Lock()
+        self._closed = False
         self._sock = sock
 
     def write(self, data: bytes) -> None:
@@ -97,8 +111,17 @@ class _UnixSocketTransport:
         return bytes(chunks)
 
     def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            sock = self._sock
         try:
-            self._sock.close()
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
         except OSError:
             pass
 
@@ -124,11 +147,18 @@ def _open_default_transport() -> DiscordIpcTransport | None:
         )
         if d
     ]
+    current_uid = os.getuid() if hasattr(os, "getuid") else None
     for base in dict.fromkeys(base_dirs):
         for idx in range(10):
             sock_path = os.path.join(base, f"discord-ipc-{idx}")
             if not os.path.exists(sock_path):
                 continue
+            if current_uid is not None:
+                try:
+                    if os.stat(sock_path).st_uid != current_uid:
+                        continue
+                except OSError:
+                    continue
             try:
                 return _UnixSocketTransport(sock_path)
             except OSError:
@@ -151,7 +181,7 @@ def read_ipc_frame(transport: DiscordIpcTransport) -> tuple[int, dict[str, Any]]
     raw = transport.read_exact(length) if length > 0 else b"{}"
     parsed = json.loads(raw.decode("utf-8"))
     if not isinstance(parsed, dict):
-        return (opcode, {})
+        raise ValueError("Discord IPC frame payload must be a JSON object")
     return (opcode, parsed)
 
 
@@ -188,7 +218,7 @@ def build_activity_payload(
     *,
     hide_filename: bool = True,
     show_github_button: bool = True,
-    app_version: str = "2.2.0",
+    app_version: str = __version__,
 ) -> dict[str, Any]:
     """Build a Discord ``SET_ACTIVITY`` activity object from ``presence`` and privacy settings."""
     mode = presence.mode.strip().lower()
@@ -266,7 +296,7 @@ class DiscordRpcClient:
         self,
         *,
         client_id: str | None = None,
-        app_version: str = "2.2.0",
+        app_version: str = __version__,
         enabled: bool = True,
         hide_filename: bool = True,
         show_github_button: bool = True,
@@ -296,6 +326,7 @@ class DiscordRpcClient:
         self._running: bool = False
         self._thread: threading.Thread | None = None
         self._transport: DiscordIpcTransport | None = None
+        self._active_transport: DiscordIpcTransport | None = None
 
         self._presence: PresenceState = PresenceState(started_at=int(time.time()))
         self._dirty: bool = True
@@ -365,8 +396,19 @@ class DiscordRpcClient:
             self._cond.notify_all()
             thread = self._thread
             self._thread = None
-        if was_running and thread is not None and thread.is_alive():
-            thread.join(timeout=2.0)
+        if not was_running or thread is None:
+            return
+        if thread.is_alive():
+            thread.join(timeout=0.25)
+        if thread.is_alive():
+            with self._cond:
+                active = self._active_transport or self._transport
+            if active is not None:
+                try:
+                    active.close()
+                except Exception:
+                    pass
+            thread.join(timeout=1.75)
 
     def configure(
         self,
@@ -408,9 +450,17 @@ class DiscordRpcClient:
                 self._urgent = True
             self._cond.notify_all()
 
+    def _clear_active_transport(self, transport: DiscordIpcTransport) -> None:
+        with self._cond:
+            if self._active_transport is transport:
+                self._active_transport = None
+
     def _disconnect(self, *, clear_activity: bool) -> None:
-        transport = self._transport
-        self._transport = None
+        with self._cond:
+            transport = self._transport
+            if transport is None:
+                transport = self._active_transport
+            self._transport = None
         self._last_sent_payload = None
         self._last_sent_mode = ""
         if transport is None:
@@ -424,13 +474,29 @@ class DiscordRpcClient:
             transport.write(encode_ipc_frame(_OP_CLOSE, {}))
         except Exception:
             pass
-        transport.close()
+        self._clear_active_transport(transport)
+        try:
+            transport.close()
+        except Exception:
+            pass
 
     def _connect(self) -> bool:
         if not self._client_id:
             return False
         transport = self._transport_factory()
         if transport is None:
+            return False
+        with self._cond:
+            if not self._running:
+                close_early = True
+            else:
+                self._active_transport = transport
+                close_early = False
+        if close_early:
+            try:
+                transport.close()
+            except Exception:
+                pass
             return False
         try:
             transport.write(
@@ -441,12 +507,31 @@ class DiscordRpcClient:
             )
             opcode, reply = read_ipc_frame(transport)
             if opcode == _OP_CLOSE or reply.get("evt") == "ERROR":
+                self._clear_active_transport(transport)
                 transport.close()
                 return False
         except Exception:
-            transport.close()
+            self._clear_active_transport(transport)
+            try:
+                transport.close()
+            except Exception:
+                pass
             return False
-        self._transport = transport
+        with self._cond:
+            if not self._running:
+                if self._active_transport is transport:
+                    self._active_transport = None
+                close_now = True
+            else:
+                self._transport = transport
+                self._active_transport = transport
+                close_now = False
+        if close_now:
+            try:
+                transport.close()
+            except Exception:
+                pass
+            return False
         self._last_sent_payload = None
         self._last_sent_mode = ""
         return True
@@ -469,11 +554,20 @@ class DiscordRpcClient:
         )
         transport.write(frame)
         opcode, reply = read_ipc_frame(transport)
-        if opcode == _OP_PING:
+        pings = 0
+        while opcode == _OP_PING:
+            pings += 1
+            if pings > _MAX_CONSECUTIVE_PINGS:
+                raise OSError("Too many consecutive Discord IPC PING frames")
             transport.write(encode_ipc_frame(_OP_PONG, reply))
             opcode, reply = read_ipc_frame(transport)
         if opcode == _OP_CLOSE:
             raise OSError("Discord closed IPC connection")
+        if reply.get("evt") == "ERROR":
+            data = reply.get("data")
+            message = data.get("message") if isinstance(data, dict) else None
+            detail = str(message) if message else "unknown error"
+            raise OSError(f"Discord IPC error: {detail}")
 
     def _worker_loop(self) -> None:
         try:
@@ -503,14 +597,22 @@ class DiscordRpcClient:
                     if now < self._next_connect_monotonic:
                         wait_sec = min(0.5, max(0.01, self._next_connect_monotonic - now))
                         with self._cond:
-                            if self._running and not self._urgent:
+                            self._urgent = False
+                            if (
+                                self._running
+                                and self._enabled
+                                and self._clock() < self._next_connect_monotonic
+                            ):
                                 self._cond.wait(timeout=wait_sec)
                         continue
                     if not self._connect():
-                        self._next_connect_monotonic = self._clock() + self._reconnect_interval_sec
                         with self._cond:
                             self._urgent = False
-                            if self._running:
+                            if self._enabled:
+                                self._next_connect_monotonic = (
+                                    self._clock() + self._reconnect_interval_sec
+                                )
+                            if self._running and self._enabled:
                                 self._cond.wait(timeout=min(0.5, self._reconnect_interval_sec))
                         continue
                     dirty = True
@@ -545,7 +647,11 @@ class DiscordRpcClient:
                         self._send_set_activity(self._transport, payload)
                     except Exception:
                         self._disconnect(clear_activity=False)
-                        self._next_connect_monotonic = self._clock() + self._reconnect_interval_sec
+                        with self._cond:
+                            if self._enabled:
+                                self._next_connect_monotonic = (
+                                    self._clock() + self._reconnect_interval_sec
+                                )
                     else:
                         self._last_sent_payload = payload
                         self._last_sent_mode = presence.mode
