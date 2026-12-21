@@ -35,13 +35,13 @@ def test_prepare_roi_for_ocr_normalizes_scale_without_synthetic_borders():
 
     small_roi = _make_bgr(28, 160, color=(200, 180, 160))
     prep_small = _prepare_roi_for_ocr(small_roi)
-    assert prep_small.shape[0] == 56
-    assert prep_small.shape[1] == 320
+    assert prep_small.shape[0] == 96
+    assert prep_small.shape[1] == 549
     assert int(prep_small[0, 0, 0]) == 200
 
-    normal_roi = _make_bgr(64, 160, color=(120, 120, 120))
+    normal_roi = _make_bgr(96, 160, color=(120, 120, 120))
     prep_norm = _prepare_roi_for_ocr(normal_roi)
-    assert prep_norm.shape == (64, 160, 3)
+    assert prep_norm.shape == (96, 160, 3)
 
     wide_roi = _make_bgr(170, 1536, color=(80, 80, 80))
     prep_wide = _prepare_roi_for_ocr(wide_roi)
@@ -788,15 +788,348 @@ def test_prepare_roi_for_ocr_single_resize_on_wide_1080p_roi(monkeypatch):
     out = _prepare_roi_for_ocr(roi_1080p)
 
     assert len(calls) == 1, f"Expected single cv2.resize call, saw {len(calls)}: {calls}"
-    assert out.shape[0] >= 56
+    assert out.shape[0] >= 96
     assert out.shape[1] <= 960
-    assert out.shape == (56, 960, 3)
-    assert calls[0][1] == cv2.INTER_AREA
+    assert out.shape == (96, 960, 3)
+    assert calls[0][1] == cv2.INTER_CUBIC
 
     calls.clear()
     roi_short_wide = _make_bgr(40, 1200, color=(90, 90, 90))
     out2 = _prepare_roi_for_ocr(roi_short_wide)
     assert len(calls) == 1
-    assert out2.shape == (56, 960, 3)
+    assert out2.shape == (96, 960, 3)
     assert calls[0][1] == cv2.INTER_CUBIC
+
+
+def test_prepare_roi_for_ocr_upscales_480p_77px_roi_without_downscaling():
+    from muzhen.core.ocr_engine import _prepare_roi_for_ocr
+
+    roi_480p = _make_bgr(77, 512, color=(120, 120, 120))
+    prep_480p = _prepare_roi_for_ocr(roi_480p)
+    assert prep_480p.shape[0] >= 96
+    assert prep_480p.shape[0] == 96
+    assert prep_480p.shape[1] <= 960
+    assert prep_480p.shape[1] == 638
+
+    roi_1080p = _make_bgr(173, 1536, color=(80, 80, 80))
+    prep_1080p = _prepare_roi_for_ocr(roi_1080p)
+    assert prep_1080p.shape == (108, 960, 3)
+
+
+def test_expand_det_boxes_horizontally_clamps_bounds_and_avoids_neighbor_overlap():
+    from muzhen.core.ocr_engine import _expand_det_boxes_horizontally
+
+    single = np.array(
+        [[[4.0, 20.0], [104.0, 20.0], [104.0, 60.0], [4.0, 60.0]]],
+        dtype=np.float32,
+    )
+    expanded_single = _expand_det_boxes_horizontally(single, img_w=115, img_h=80, expand_ratio=0.45)
+    assert len(expanded_single) == 1
+    assert expanded_single[0].dtype == np.float32
+    assert expanded_single[0].shape == (4, 2)
+    assert expanded_single[0][:, 0].min() == pytest.approx(0.0)
+    assert expanded_single[0][:, 0].max() == pytest.approx(114.0)
+
+    mid_box = np.array(
+        [[[100.0, 20.0], [200.0, 20.0], [200.0, 60.0], [100.0, 60.0]]],
+        dtype=np.float32,
+    )
+    expanded_mid = _expand_det_boxes_horizontally(mid_box, img_w=500, img_h=100, expand_ratio=0.45)
+    assert expanded_mid[0][:, 0].min() == pytest.approx(82.0)
+    assert expanded_mid[0][:, 0].max() == pytest.approx(218.0)
+
+    adjacent = np.array(
+        [
+            [[100.0, 20.0], [200.0, 20.0], [200.0, 60.0], [100.0, 60.0]],
+            [[210.0, 20.0], [310.0, 20.0], [310.0, 60.0], [210.0, 60.0]],
+        ],
+        dtype=np.float32,
+    )
+    expanded_adj = _expand_det_boxes_horizontally(adjacent, img_w=500, img_h=100, expand_ratio=0.45)
+    assert expanded_adj[0][:, 0].max() == pytest.approx(205.0)
+    assert expanded_adj[1][:, 0].min() == pytest.approx(205.0)
+    assert expanded_adj[0][:, 0].max() <= expanded_adj[1][:, 0].min()
+
+    overlapping = np.array(
+        [
+            [[100.0, 20.0], [204.0, 20.0], [204.0, 60.0], [100.0, 60.0]],
+            [[196.0, 20.0], [300.0, 20.0], [300.0, 60.0], [196.0, 60.0]],
+        ],
+        dtype=np.float32,
+    )
+    expanded_ov = _expand_det_boxes_horizontally(overlapping, img_w=500, img_h=100, expand_ratio=0.45)
+    assert expanded_ov[0][:, 0].max() == pytest.approx(204.0)
+    assert expanded_ov[1][:, 0].min() == pytest.approx(196.0)
+
+    two_lines = np.array(
+        [
+            [[100.0, 10.0], [200.0, 10.0], [200.0, 40.0], [100.0, 40.0]],
+            [[210.0, 60.0], [310.0, 60.0], [310.0, 90.0], [210.0, 90.0]],
+        ],
+        dtype=np.float32,
+    )
+    expanded_lines = _expand_det_boxes_horizontally(two_lines, img_w=500, img_h=120, expand_ratio=0.45)
+    assert expanded_lines[0][:, 0].max() == pytest.approx(213.5)
+    assert expanded_lines[1][:, 0].min() == pytest.approx(196.5)
+
+
+def test_group_and_format_boxes_preserves_inline_flat_hanzi_yi():
+    from muzhen.core.ocr_engine import _group_and_format_boxes
+
+    items = [
+        [[[100.0, 30.0], [128.0, 30.0], [128.0, 44.0], [100.0, 44.0]], "一", 0.70],
+        [[[135.0, 17.0], [380.0, 17.0], [380.0, 57.0], [135.0, 57.0]], "下子变成零分了", 0.99],
+        [[[10.0, 0.0], [30.0, 0.0], [30.0, 10.0], [10.0, 10.0]], "口", 0.65],
+        [[[400.0, 6.0], [420.0, 6.0], [420.0, 20.0], [400.0, 20.0]], "一", 0.65],
+        [[[440.0, 25.0], [460.0, 25.0], [460.0, 49.0], [440.0, 49.0]], "1", 0.70],
+    ]
+    text, conf = _group_and_format_boxes((items, [0.01]))
+    assert text == "一 下子变成零分了"
+    assert conf == pytest.approx(0.70)
+
+
+def test_detect_native_4d_batch_runtime_error_falls_back_to_per_roi(monkeypatch, caplog):
+    import onnxruntime
+    import rapidocr
+
+    class _FakeDetModelFail:
+        mean = [0.5, 0.5, 0.5]
+        std = [0.5, 0.5, 0.5]
+
+        @staticmethod
+        def session(_tensor: np.ndarray) -> np.ndarray:
+            raise RuntimeError("DML OOM")
+
+        class postprocess_op:
+            box_thresh = 0.55
+
+            def __call__(self, _pred, _shape):
+                return np.empty((0, 4, 2), dtype=np.float32), []
+
+    class _FakeCpuRapidOCR:
+        def __init__(self, params=None):
+            self.use_dml = bool((params or {}).get("EngineConfig.onnxruntime.use_dml"))
+
+        def _load_det_model(self):
+            return _FakeDetModelFail()
+
+        def __call__(self, _roi: np.ndarray):
+            class _Out:
+                boxes = np.array(
+                    [[[20.0, 10.0], [180.0, 10.0], [180.0, 40.0], [20.0, 40.0]]],
+                    dtype=np.float32,
+                )
+
+            return _Out()
+
+    monkeypatch.setattr(rapidocr, "RapidOCR", _FakeCpuRapidOCR)
+    caplog.set_level(logging.WARNING)
+    cpu_engine = OcrEngine(provider="cpu")
+    out = cpu_engine.detect_grid_batch([_make_bgr(64, 320)])
+    assert len(out) == 1 and len(out[0]) == 1
+    assert any("dml oom" in rec.message.lower() for rec in caplog.records)
+
+    caplog.clear()
+    init_flags: list[bool] = []
+
+    class _FakeDetModelOk:
+        mean = [0.5, 0.5, 0.5]
+        std = [0.5, 0.5, 0.5]
+
+        class _OrtSess:
+            @staticmethod
+            def get_providers():
+                return ["CPUExecutionProvider"]
+
+        class _Sess:
+            session = None
+
+            def __call__(self, tensor: np.ndarray) -> np.ndarray:
+                n, _c, h, w = tensor.shape
+                preds = np.zeros((n, 1, h, w), dtype=np.float32)
+                preds[:, :, 10:40, 20:180] = 0.9
+                return preds
+
+        def __init__(self):
+            self.session = self._Sess()
+            self.session.session = self._OrtSess()
+
+        @staticmethod
+        def postprocess_op(_pred, _shape):
+            return (
+                np.array(
+                    [[[20.0, 10.0], [180.0, 10.0], [180.0, 40.0], [20.0, 40.0]]],
+                    dtype=np.float32,
+                ),
+                [0.9],
+            )
+
+    class _FakeDmlThenCpuDetRapidOCR:
+        def __init__(self, params=None):
+            self.use_dml = bool((params or {}).get("EngineConfig.onnxruntime.use_dml"))
+            init_flags.append(self.use_dml)
+
+        def _load_det_model(self):
+            if self.use_dml:
+                return _FakeDetModelFail()
+            return _FakeDetModelOk()
+
+        def __call__(self, _roi: np.ndarray):
+            class _Out:
+                boxes = None
+
+            return _Out()
+
+    monkeypatch.setattr(
+        onnxruntime,
+        "get_available_providers",
+        lambda: ["DmlExecutionProvider", "CPUExecutionProvider"],
+    )
+    monkeypatch.setattr(rapidocr, "RapidOCR", _FakeDmlThenCpuDetRapidOCR)
+    dml_engine = OcrEngine(provider="directml")
+    dml_out = dml_engine.detect_grid_batch([_make_bgr(64, 320)])
+    assert init_flags == [True, False]
+    assert dml_engine.det_batch_size == 8
+    assert len(dml_out) == 1 and len(dml_out[0]) == 1
+    assert any("directml" in rec.message.lower() for rec in caplog.records)
+
+
+def test_recognize_roi_runtime_dml_error_falls_back_to_cpu(monkeypatch, caplog):
+    import onnxruntime
+    import rapidocr
+
+    monkeypatch.setattr(
+        onnxruntime,
+        "get_available_providers",
+        lambda: ["DmlExecutionProvider", "CPUExecutionProvider"],
+    )
+    init_flags: list[bool] = []
+
+    class _FakeRuntimeFailRapidOCR:
+        def __init__(self, params=None):
+            self._use_dml = bool((params or {}).get("EngineConfig.onnxruntime.use_dml"))
+            init_flags.append(self._use_dml)
+
+        def __call__(self, _img: np.ndarray):
+            if self._use_dml:
+                raise RuntimeError("DML TDR")
+            return ([[[[10.0, 10.0], [120.0, 10.0], [120.0, 40.0], [10.0, 40.0]], "回退识别", 0.95]], [0.01])
+
+    monkeypatch.setattr(rapidocr, "RapidOCR", _FakeRuntimeFailRapidOCR)
+    caplog.set_level(logging.WARNING)
+    engine = OcrEngine(provider="directml")
+    text, conf = engine.recognize_roi(_make_bgr(77, 512))
+    assert (text, conf) == ("回退识别", pytest.approx(0.95))
+    assert init_flags == [True, False]
+    assert any("directml" in rec.message.lower() for rec in caplog.records)
+
+
+def test_recognize_roi_decoupled_expands_boxes_and_filters_text_score(monkeypatch, caplog):
+    import rapidocr
+
+    captured_boxes: list[np.ndarray] = []
+
+    class _FakeDetModel:
+        def __call__(self, _img: np.ndarray):
+            class _DetOut:
+                boxes = np.array(
+                    [
+                        [[100.0, 20.0], [200.0, 20.0], [200.0, 60.0], [100.0, 60.0]],
+                        [[210.0, 20.0], [310.0, 20.0], [310.0, 60.0], [210.0, 60.0]],
+                    ],
+                    dtype=np.float32,
+                )
+
+            return _DetOut()
+
+    class _FakeRecModel:
+        def __call__(self, rec_input):
+            assert hasattr(rec_input, "img")
+            assert len(rec_input.img) == 2
+
+            class _RecOut:
+                txts = ("测试", "噪声")
+                scores = (0.94, 0.40)
+
+            return _RecOut()
+
+    class _FakeDecoupledRapidOCR:
+        text_score = 0.5
+
+        def __init__(self, params=None):
+            self.params = params or {}
+
+        def _load_det_model(self):
+            return _FakeDetModel()
+
+        def _load_rec_model(self):
+            return _FakeRecModel()
+
+        def crop_text_regions(self, img: np.ndarray, det_boxes: np.ndarray):
+            captured_boxes.extend(list(det_boxes))
+            return [img[:, 0:10], img[:, 10:20]]
+
+        def __call__(self, _img: np.ndarray):
+            raise AssertionError("Black-box __call__ should not be invoked when decoupled hooks work")
+
+    monkeypatch.setattr(rapidocr, "RapidOCR", _FakeDecoupledRapidOCR)
+    engine = OcrEngine(provider="cpu")
+    text, conf = engine.recognize_roi(_make_bgr(96, 512))
+    assert text == "测试"
+    assert conf == pytest.approx(0.94)
+    assert len(captured_boxes) == 2
+    assert captured_boxes[0][:, 0].min() == pytest.approx(82.0)
+    assert captured_boxes[0][:, 0].max() == pytest.approx(205.0)
+    assert captured_boxes[1][:, 0].min() == pytest.approx(205.0)
+    assert captured_boxes[1][:, 0].max() == pytest.approx(328.0)
+
+    class _FakeBrokenHookRapidOCR:
+        def __init__(self, params=None):
+            self.params = params or {}
+
+        def _load_det_model(self):
+            return _FakeDetModel()
+
+        def _load_rec_model(self):
+            return _FakeRecModel()
+
+        def crop_text_regions(self, _img: np.ndarray, _det_boxes: np.ndarray):
+            raise AttributeError("API changed")
+
+        def __call__(self, _img: np.ndarray):
+            return ([[[[10.0, 10.0], [100.0, 10.0], [100.0, 40.0], [10.0, 40.0]], "兜底成功", 0.91]], [0.01])
+
+    monkeypatch.setattr(rapidocr, "RapidOCR", _FakeBrokenHookRapidOCR)
+    caplog.set_level(logging.WARNING)
+    fallback_engine = OcrEngine(provider="cpu")
+    assert fallback_engine.recognize_roi(_make_bgr(96, 512)) == ("兜底成功", pytest.approx(0.91))
+    assert any("decoupled" in rec.message.lower() for rec in caplog.records)
+
+
+@pytest.mark.integration
+def test_episode22_480p_recovers_leading_yi():
+    from muzhen.core.models import RoiRect
+    from muzhen.core.postprocess import normalize_cjk_text
+    from muzhen.core.video_reader import VideoReader
+
+    video_path = (
+        Path(__file__).resolve().parent.parent
+        / "Resource"
+        / "【官方Official】战斗王之飓风战魂2_第22集 — Infinity Nado 2 _ Episode 22.mp4"
+    )
+    if not video_path.exists():
+        pytest.skip(f"Episode 22 video fixture not available: {video_path}")
+
+    roi = RoiRect(0.10, 0.78, 0.80, 0.16)
+    with VideoReader(video_path) as reader:
+        meta = reader.metadata
+        x1, y1, x2, y2 = roi.to_pixels(meta.width, meta.height)
+        _fidx, _pts, frame_bgr = reader.read_frame_at_ms(meta.start_pts_ms + 198800)
+        roi_bgr = np.ascontiguousarray(frame_bgr[y1:y2, x1:x2])
+
+    engine = OcrEngine(provider="cpu", ocr_model="accurate")
+    raw_text, conf = engine.recognize_roi(roi_bgr)
+    text = normalize_cjk_text(raw_text)
+    assert text == "一下子变成零分了"
+    assert conf >= 0.90
 

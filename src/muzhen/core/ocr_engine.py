@@ -17,10 +17,12 @@ from muzhen.core.models import ExtractionCancelled, OcrSegment, RawSegment
 
 logger = logging.getLogger(__name__)
 
-_MIN_OCR_HEIGHT = 56
+_MIN_OCR_HEIGHT = 96
 _MAX_OCR_WIDTH = 960
 _DET_LIMIT_TYPE = "max"
 _DET_LIMIT_SIDE_LEN = 960
+_DET_HORIZONTAL_EXPAND_RATIO = 0.45
+_DEFAULT_TEXT_SCORE = 0.5
 _DET_MOBILE_THRESH = 0.30
 _DET_MOBILE_BOX_THRESH = 0.55
 _DET_BATCH_MAX_WIDTH = 640
@@ -39,6 +41,7 @@ _MODEL_PRESETS: dict[str, tuple[str, str]] = {
 }
 _SUPPORTED_MODELS = tuple(_MODEL_PRESETS.keys())
 _HANZI_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_FLAT_HANZI_CHARS = frozenset("一二三")
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +73,144 @@ def _prepare_roi_for_ocr(bgr_roi: np.ndarray) -> np.ndarray:
 
     interp = cv2.INTER_AREA if (target_w <= w and target_h <= h) else cv2.INTER_CUBIC
     return cv2.resize(bgr_roi, (target_w, target_h), interpolation=interp)
+
+
+def _expand_det_boxes_horizontally(
+    boxes_arr: Any,
+    img_w: int,
+    img_h: int,
+    *,
+    expand_ratio: float = _DET_HORIZONTAL_EXPAND_RATIO,
+) -> list[np.ndarray]:
+    """Expand detected 4-point text polygons horizontally while clamping bounds and preventing neighbor overlap."""
+    if boxes_arr is None or len(boxes_arr) == 0:
+        return []
+
+    max_x = float(max(0, img_w - 1))
+    max_y = float(max(0, img_h - 1))
+
+    if expand_ratio <= 0.0:
+        clamped: list[np.ndarray] = []
+        for box in boxes_arr:
+            pts = np.asarray(box, dtype=np.float32).copy()
+            pts[:, 0] = np.clip(pts[:, 0], 0.0, max_x)
+            pts[:, 1] = np.clip(pts[:, 1], 0.0, max_y)
+            clamped.append(pts)
+        return clamped
+
+    meta: list[tuple[np.ndarray, float, float, float, float, float, float, float]] = []
+    for box in boxes_arr:
+        pts = np.asarray(box, dtype=np.float32).copy()
+        x1 = float(pts[:, 0].min())
+        x2 = float(pts[:, 0].max())
+        y1 = float(pts[:, 1].min())
+        y2 = float(pts[:, 1].max())
+        bh = max(1.0, y2 - y1)
+        cx = 0.5 * (x1 + x2)
+        cy = 0.5 * (y1 + y2)
+        meta.append((pts, x1, x2, y1, y2, bh, cx, cy))
+
+    count = len(meta)
+    left_limits = [0.0] * count
+    right_limits = [max_x] * count
+
+    for i in range(count):
+        _pts_a, ax1, ax2, ay1, ay2, abh, acx, acy = meta[i]
+        for j in range(count):
+            if i == j:
+                continue
+            _pts_b, bx1, bx2, by1, by2, bbh, bcx, bcy = meta[j]
+            y_inter = max(0.0, min(ay2, by2) - max(ay1, by1))
+            min_h = max(1.0, min(abh, bbh))
+            if (y_inter / min_h) < 0.4 and abs(acy - bcy) > 0.5 * min_h:
+                continue
+            if bcx < acx and bx1 < ax1 and bx2 < ax2:
+                mid = 0.5 * (bx2 + ax1)
+                left_limits[i] = max(left_limits[i], min(ax1, mid))
+            elif bcx > acx and bx1 > ax1 and bx2 > ax2:
+                mid = 0.5 * (ax2 + bx1)
+                right_limits[i] = min(right_limits[i], max(ax2, mid))
+
+    expanded: list[np.ndarray] = []
+    for i in range(count):
+        pts, x1, x2, _y1, _y2, bh, cx, _cy = meta[i]
+        left_limit = max(0.0, min(max_x, left_limits[i]))
+        right_limit = max(0.0, min(max_x, right_limits[i]))
+        margin = expand_ratio * bh
+        new_x1 = max(left_limit, min(max_x, x1 - margin))
+        new_x2 = min(right_limit, max(0.0, x2 + margin))
+        shift_left = max(0.0, x1 - new_x1)
+        shift_right = max(0.0, new_x2 - x2)
+        for k in range(len(pts)):
+            if pts[k, 0] <= cx:
+                pts[k, 0] = max(left_limit, min(max_x, pts[k, 0] - shift_left))
+            else:
+                pts[k, 0] = max(0.0, min(right_limit, pts[k, 0] + shift_right))
+            pts[k, 1] = max(0.0, min(max_y, pts[k, 1]))
+        expanded.append(pts)
+    return expanded
+
+
+def _is_outlier_tiny_hanzi(box: _OcrBox, main_cy: float, main_h: float) -> bool:
+    """Return True for detached or out-of-band low-score single Hanzi noise while keeping inline flat glyphs."""
+    if len(box.text) != 1 or not _HANZI_RE.search(box.text) or box.score >= 0.75:
+        return False
+    dy = abs(box.cy - main_cy)
+    if dy > 0.8 * main_h:
+        return True
+    if box.height >= 0.55 * main_h:
+        return False
+    if box.text in _FLAT_HANZI_CHARS and dy <= 0.45 * main_h:
+        return False
+    return True
+
+
+def _can_use_decoupled_ocr(engine: Any) -> bool:
+    """Return True when a RapidOCR engine exposes detached Det, crop, and Rec hooks."""
+    return (
+        callable(getattr(engine, "_load_det_model", None))
+        and callable(getattr(engine, "_load_rec_model", None))
+        and callable(getattr(engine, "crop_text_regions", None))
+    )
+
+
+def _run_decoupled_ocr(engine: Any, prepared: np.ndarray) -> Any:
+    """Run decoupled Det, horizontal polygon expansion, crop, and Rec with text_score filtering."""
+    from rapidocr.ch_ppocr_rec import TextRecInput
+
+    det_model = engine._load_det_model()
+    rec_model = engine._load_rec_model()
+    det_res = det_model(prepared)
+    det_boxes = getattr(det_res, "boxes", None)
+    if det_boxes is None or len(det_boxes) == 0:
+        return None
+    img_h, img_w = prepared.shape[:2]
+    expanded_boxes = _expand_det_boxes_horizontally(
+        det_boxes,
+        img_w,
+        img_h,
+        expand_ratio=_DET_HORIZONTAL_EXPAND_RATIO,
+    )
+    boxes_arr = np.asarray(expanded_boxes, dtype=np.float32)
+    crops = engine.crop_text_regions(prepared, boxes_arr)
+    if not crops:
+        return None
+    rec_res = rec_model(TextRecInput(img=crops))
+    txts = getattr(rec_res, "txts", None)
+    scores = getattr(rec_res, "scores", None)
+    if not txts or not scores:
+        return None
+    text_score = float(getattr(engine, "text_score", _DEFAULT_TEXT_SCORE))
+    filtered: list[tuple[np.ndarray, str, float]] = []
+    for box, txt, score in zip(expanded_boxes, txts, scores):
+        text_val = str(txt)
+        score_val = float(score)
+        if not text_val.strip() or score_val < text_score:
+            continue
+        filtered.append((box, text_val, score_val))
+    if not filtered:
+        return None
+    return (filtered, [0.0])
 
 
 def _extract_raw_items(raw_output: Any) -> list[tuple[Any, str, float]]:
@@ -131,16 +272,7 @@ def _group_and_format_boxes(raw_output: Any) -> tuple[str, float]:
     if main_boxes:
         main_cy = float(np.median([b.cy for b in main_boxes]))
         main_h = float(np.median([b.height for b in main_boxes]))
-        filtered = [
-            b
-            for b in boxes
-            if not (
-                len(b.text) == 1
-                and _HANZI_RE.search(b.text)
-                and b.score < 0.75
-                and (abs(b.cy - main_cy) > 0.8 * main_h or b.height < 0.55 * main_h)
-            )
-        ]
+        filtered = [b for b in boxes if not _is_outlier_tiny_hanzi(b, main_cy, main_h)]
         if filtered:
             boxes = filtered
 
@@ -197,8 +329,7 @@ def _build_rapidocr_params(ocr_model: str, *, use_dml: bool) -> dict[str, Any]:
         models_dir_str = str(models_dir)
         params["Global.model_root_dir"] = models_dir_str
         params["Det.model_root_dir"] = models_dir_str
-        if params.get("Global.use_rec"):
-            params["Rec.model_root_dir"] = models_dir_str
+        params["Rec.model_root_dir"] = models_dir_str
     return params
 
 
@@ -229,8 +360,6 @@ def _build_det_mobile_params(*, use_dml: bool) -> dict[str, Any]:
         models_dir_str = str(models_dir)
         params["Global.model_root_dir"] = models_dir_str
         params["Det.model_root_dir"] = models_dir_str
-        if params.get("Global.use_rec"):
-            params["Rec.model_root_dir"] = models_dir_str
     return params
 
 
@@ -312,6 +441,7 @@ class OcrEngine:
         self._injected_callable: bool = ocr_callable is not None
         self._injected_det_callable: bool = det_callable is not None
         self._det_dml_active: bool | None = None
+        self._engine_dml_active: bool | None = None
         self._inference_lock = threading.RLock()
 
     @property
@@ -348,7 +478,6 @@ class OcrEngine:
         params_builder: Callable[..., dict[str, Any]],
         *,
         eager_check: bool = False,
-        eager_det_check: bool = False,
     ) -> tuple[Any, bool]:
         import rapidocr
 
@@ -363,7 +492,7 @@ class OcrEngine:
                 dml_params = params_builder(use_dml=True)
                 engine = rapidocr.RapidOCR(params=dml_params)
                 dml_active = True
-                if eager_check or eager_det_check:
+                if eager_check:
                     use_det = dml_params.get("Global.use_det", True)
                     use_rec = dml_params.get("Global.use_rec", True)
                     loaders: list[Callable[[], Any]] = []
@@ -394,7 +523,7 @@ class OcrEngine:
         with self._inference_lock:
             if self._engine is not None:
                 return self._engine
-            self._engine, _ = self._init_rapidocr_with_fallback(
+            self._engine, self._engine_dml_active = self._init_rapidocr_with_fallback(
                 lambda *, use_dml: _build_rapidocr_params(self.ocr_model, use_dml=use_dml),
                 eager_check=True,
             )
@@ -630,9 +759,64 @@ class OcrEngine:
                     and callable(getattr(det_model, "session", None))
                     and callable(getattr(det_model, "postprocess_op", None))
                 ):
-                    return self._detect_native_4d_batch(det_model, rois)
+                    try:
+                        return self._detect_native_4d_batch(det_model, rois)
+                    except Exception as exc:
+                        dml_active = (
+                            self._det_dml_active
+                            if self._det_dml_active is not None
+                            else (self.provider == "directml")
+                        )
+                        if dml_active:
+                            logger.warning(
+                                "Native 4D Det batch failed on DirectML (%s); rebuilding Det engine on CPU and retrying.",
+                                exc,
+                            )
+                            import rapidocr
+
+                            cpu_det_engine = rapidocr.RapidOCR(
+                                params=_build_det_mobile_params(use_dml=False)
+                            )
+                            self._det_engine = cpu_det_engine
+                            self._det_dml_active = False
+                            retry_load_det = getattr(cpu_det_engine, "_load_det_model", None)
+                            if callable(retry_load_det):
+                                try:
+                                    cpu_det_model = retry_load_det()
+                                    if (
+                                        cpu_det_model is not None
+                                        and callable(getattr(cpu_det_model, "session", None))
+                                        and callable(getattr(cpu_det_model, "postprocess_op", None))
+                                    ):
+                                        return self._detect_native_4d_batch(cpu_det_model, rois)
+                                except Exception as retry_exc:
+                                    logger.warning(
+                                        "CPU 4D Det batch retry failed (%s); falling back to per-ROI detection.",
+                                        retry_exc,
+                                    )
+                            return self._detect_per_roi_fallback(cpu_det_engine, rois)
+                        logger.warning(
+                            "Native 4D Det batch failed (%s); falling back to per-ROI detection.",
+                            exc,
+                        )
+                        return self._detect_per_roi_fallback(det_engine, rois)
 
             return self._detect_per_roi_fallback(det_engine, rois)
+
+    def _invoke_engine_once(
+        self,
+        engine: Callable[[np.ndarray], Any],
+        prepared: np.ndarray,
+    ) -> Any:
+        if not self._injected_callable and _can_use_decoupled_ocr(engine):
+            try:
+                return _run_decoupled_ocr(engine, prepared)
+            except (AttributeError, TypeError, ImportError) as exc:
+                logger.warning(
+                    "Decoupled RapidOCR pipeline unavailable (%s); falling back to black-box OCR call.",
+                    exc,
+                )
+        return engine(prepared)
 
     def recognize_roi(
         self,
@@ -648,7 +832,28 @@ class OcrEngine:
         prepared = source if self._injected_callable else _prepare_roi_for_ocr(source)
         with self._inference_lock:
             engine = self._ensure_engine()
-            raw_output = engine(prepared)
+            try:
+                raw_output = self._invoke_engine_once(engine, prepared)
+            except Exception as exc:
+                dml_active = (
+                    self._engine_dml_active
+                    if self._engine_dml_active is not None
+                    else (self.provider == "directml")
+                )
+                if self._injected_callable or not dml_active:
+                    raise
+                logger.warning(
+                    "Runtime DirectML OCR failure (%s); rebuilding OCR engine on CPU and retrying once.",
+                    exc,
+                )
+                import rapidocr
+
+                cpu_engine = rapidocr.RapidOCR(
+                    params=_build_rapidocr_params(self.ocr_model, use_dml=False)
+                )
+                self._engine = cpu_engine
+                self._engine_dml_active = False
+                raw_output = self._invoke_engine_once(cpu_engine, prepared)
         return _group_and_format_boxes(raw_output)
 
     def encode_thumbnail_png(self, bgr_roi: np.ndarray) -> bytes:
