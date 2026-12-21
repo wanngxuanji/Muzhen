@@ -7,12 +7,14 @@ from muzhen.core import (
     postprocess_segments as core_postprocess_segments,
     text_similarity as core_text_similarity,
 )
+from muzhen.core import postprocess
 from muzhen.core.models import ExtractConfig, OcrSegment
 from muzhen.core.postprocess import (
     normalize_cjk_text,
     postprocess_segments,
     text_similarity,
 )
+from muzhen.ui import i18n
 
 
 def test_core_reexports_postprocess_functions():
@@ -480,4 +482,36 @@ def test_postprocess_sorts_out_of_order_segments_and_drops_overlap_slivers():
         (3, 2000, 2600, "第三句台词"),
     ]
     assert all((e.end_ms - e.start_ms) >= cfg.min_duration_ms for e in events)
+
+
+def test_format_flag_reason_produces_canonical_parseable_segments():
+    assert postprocess._find_suspicious_chars is postprocess.find_suspicious_chars
+    assert postprocess._find_confusable_ascii_in_cjk is postprocess.find_confusable_ascii_in_cjk
+
+    noisy_text = "§¤¶†‡你|我_他+你-我/他I你l我"
+    reason = postprocess.format_flag_reason(
+        confidence=0.72,
+        conf_threshold=0.85,
+        text=noisy_text,
+    )
+    assert reason == "Low confidence (0.72); Suspicious chars: § ¤ ¶ †; Confusable ASCII: + - / I"
+    assert i18n.localize_flag_reason("en", reason) == reason
+    assert (
+        i18n.localize_flag_reason("vi", reason)
+        == "Độ tin thấp (0.72); Ký tự đáng ngờ: § ¤ ¶ †; Ký tự ASCII dễ nhầm: + - / I"
+    )
+    assert (
+        i18n.localize_flag_reason("zh", reason)
+        == "置信度低 (0.72); 可疑字符: § ¤ ¶ †; 易混淆 ASCII: + - / I"
+    )
+
+    detail_reason = postprocess.format_flag_reason(low_conf_detail="0.68 < 0.85")
+    assert detail_reason == "Low confidence (0.68 < 0.85)"
+    assert i18n.localize_flag_reason("en", detail_reason) == detail_reason
+
+    bare_low_conf = postprocess.format_flag_reason(low_conf_detail="")
+    assert bare_low_conf == "Low confidence"
+    assert i18n.localize_flag_reason("en", bare_low_conf) == bare_low_conf
+
+    assert postprocess.format_flag_reason(confidence=0.95, conf_threshold=0.85, text="你好世界") == ""
 

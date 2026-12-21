@@ -107,8 +107,12 @@ def text_similarity(a: str, b: str) -> float:
     return 1.0 - dist / max(len(na), len(nb))
 
 
-def _find_suspicious_chars(text: str) -> list[str]:
+def find_suspicious_chars(text: str) -> list[str]:
+    """Return distinct characters outside the allowed CJK/ASCII subtitle whitelist."""
     return list(dict.fromkeys(_DISALLOWED_TEXT_CHAR_RE.findall(text)))
+
+
+_find_suspicious_chars = find_suspicious_chars
 
 
 def _is_ascii_alnum(ch: str) -> bool:
@@ -127,7 +131,7 @@ def _is_protected_plus(text: str, idx: int) -> bool:
     )
 
 
-def _find_confusable_ascii_in_cjk(text: str) -> list[str]:
+def find_confusable_ascii_in_cjk(text: str) -> list[str]:
     """Detect confusable ASCII characters directly adjacent to Hanzi outside valid tokens."""
     found: list[str] = []
     n = len(text)
@@ -153,6 +157,47 @@ def _find_confusable_ascii_in_cjk(text: str) -> list[str]:
                 continue
         found.append(ch)
     return list(dict.fromkeys(found))
+
+
+_find_confusable_ascii_in_cjk = find_confusable_ascii_in_cjk
+
+
+def format_flag_reason(
+    *,
+    confidence: float | None = None,
+    conf_threshold: float | None = None,
+    low_conf_detail: str | None = None,
+    text: str = "",
+) -> str:
+    """Build canonical '; '-joined English QA flag reasons for a subtitle cue."""
+    reasons: list[str] = []
+    if low_conf_detail is not None:
+        detail = low_conf_detail.strip()
+        if detail:
+            reasons.append(f"Low confidence ({detail})")
+        else:
+            reasons.append("Low confidence")
+    elif (
+        confidence is not None
+        and conf_threshold is not None
+        and confidence < conf_threshold
+    ):
+        reasons.append(f"Low confidence ({confidence:.2f})")
+
+    if text:
+        bad_chars = find_suspicious_chars(text)
+        if bad_chars:
+            sample = " ".join(bad_chars[:4])
+            reasons.append(f"Suspicious chars: {sample}")
+        bad_set = set(bad_chars)
+        confusable = [
+            ch for ch in find_confusable_ascii_in_cjk(text) if ch not in bad_set
+        ]
+        if confusable:
+            sample = " ".join(confusable[:4])
+            reasons.append(f"Confusable ASCII: {sample}")
+
+    return "; ".join(reasons)
 
 
 def _has_suspicious_noise(text: str) -> bool:
@@ -286,19 +331,12 @@ def _is_ghost_cue(cue: _MergedCue, config: ExtractConfig) -> bool:
 
 
 def _build_flag_info(cue: _MergedCue, config: ExtractConfig) -> tuple[bool, str]:
-    reasons: list[str] = []
-    if cue.confidence < config.conf_threshold:
-        reasons.append(f"Low confidence ({cue.confidence:.2f})")
-    bad_chars = _find_suspicious_chars(cue.text)
-    if bad_chars:
-        sample = " ".join(bad_chars[:4])
-        reasons.append(f"Suspicious chars: {sample}")
-    bad_set = set(bad_chars)
-    confusable = [ch for ch in _find_confusable_ascii_in_cjk(cue.text) if ch not in bad_set]
-    if confusable:
-        sample = " ".join(confusable[:4])
-        reasons.append(f"Confusable ASCII: {sample}")
-    return (bool(reasons), "; ".join(reasons))
+    reason = format_flag_reason(
+        confidence=cue.confidence,
+        conf_threshold=config.conf_threshold,
+        text=cue.text,
+    )
+    return (bool(reason), reason)
 
 
 def _merge_adjacent_cues(cues: list[_MergedCue], config: ExtractConfig) -> list[_MergedCue]:

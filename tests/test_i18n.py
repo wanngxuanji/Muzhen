@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import ast
+from pathlib import Path
 import string
 from types import SimpleNamespace
 
@@ -40,6 +42,11 @@ REQUIRED_KEYS: tuple[str, ...] = (
     "output_browse_tip",
     "language_label",
     "lang_auto",
+    "appearance_label",
+    "backdrop_mica",
+    "backdrop_mica_alt",
+    "backdrop_acrylic",
+    "backdrop_solid",
     "discord_rpc",
     "rpc_on",
     "rpc_off",
@@ -93,10 +100,8 @@ REQUIRED_KEYS: tuple[str, ...] = (
     "test_frame_tip",
     "trim_in",
     "trim_out",
-    "trim_clear",
     "trim_full",
     "tip_seek_start",
-    "tip_play_pause",
     "tip_play",
     "tip_pause",
     "tip_step_back",
@@ -107,7 +112,6 @@ REQUIRED_KEYS: tuple[str, ...] = (
     "tip_trim_in",
     "tip_trim_out",
     "tip_trim_clear",
-    "btn_export",
     "btn_export_formats",
     "btn_no_format",
     "open_out_dir_tip",
@@ -115,8 +119,6 @@ REQUIRED_KEYS: tuple[str, ...] = (
     "tip_check_updates",
     "btn_update_available",
     "tip_update_available",
-    "author_credit",
-    "btn_star_github",
     "star_github_tip",
     "update_dialog_title",
     "update_dialog_header",
@@ -164,6 +166,9 @@ REQUIRED_KEYS: tuple[str, ...] = (
     "badge_too_short",
     "badge_overlap",
     "flag_needs_review",
+    "flag_low_conf",
+    "flag_suspicious_chars",
+    "flag_confusable_ascii",
     "btn_jump_start",
     "btn_jump_end",
     "btn_snap_in",
@@ -189,7 +194,6 @@ REQUIRED_KEYS: tuple[str, ...] = (
     "dlg_unsaved_body",
     "dlg_overwrite_title",
     "dlg_overwrite_body",
-    "dlg_error_title",
     "dlg_no_format_title",
     "dlg_no_format_body",
     "dlg_no_cues_title",
@@ -337,3 +341,88 @@ def test_tr_lookup_formatting_and_fallbacks(monkeypatch: pytest.MonkeyPatch) -> 
     vi_copy.pop("panel_settings")
     monkeypatch.setitem(TRANSLATIONS, "vi", vi_copy)
     assert tr("vi", "panel_settings") == tr("en", "panel_settings")
+
+
+def test_localize_flag_reason_translates_low_conf_and_suspicious_chars_across_en_vi_zh() -> None:
+    compound = "Low confidence (0.78); Suspicious chars: § ¤; Confusable ASCII: +"
+    assert i18n.localize_flag_reason("en", compound) == compound
+    assert (
+        i18n.localize_flag_reason("vi", compound)
+        == "Độ tin thấp (0.78); Ký tự đáng ngờ: § ¤; Ký tự ASCII dễ nhầm: +"
+    )
+    assert (
+        i18n.localize_flag_reason("zh", compound)
+        == "置信度低 (0.78); 可疑字符: § ¤; 易混淆 ASCII: +"
+    )
+
+    comparison = "Low confidence (0.68 < 0.85)"
+    assert i18n.localize_flag_reason("en", comparison) == comparison
+    assert i18n.localize_flag_reason("vi", comparison) == "Độ tin thấp (0.68 < 0.85)"
+    assert i18n.localize_flag_reason("zh", comparison) == "置信度低 (0.68 < 0.85)"
+
+    assert i18n.localize_flag_reason("en", "Low confidence") == "Low confidence"
+    assert i18n.localize_flag_reason("vi", "Low confidence") == "Độ tin thấp"
+    assert i18n.localize_flag_reason("zh", "Low confidence") == "置信度低"
+
+    assert i18n.localize_flag_reason("en", "Suspicious chars") == "Suspicious chars"
+    assert i18n.localize_flag_reason("vi", "Suspicious chars") == "Ký tự đáng ngờ"
+    assert i18n.localize_flag_reason("zh", "Suspicious chars") == "可疑字符"
+
+    assert i18n.localize_flag_reason("en", "Confusable ASCII") == "Confusable ASCII"
+    assert i18n.localize_flag_reason("vi", "Confusable ASCII") == "Ký tự ASCII dễ nhầm"
+    assert i18n.localize_flag_reason("zh", "Confusable ASCII") == "易混淆 ASCII"
+
+    mixed = "low confidence (0.71); Custom QA note"
+    assert i18n.localize_flag_reason("en", mixed) == "Low confidence (0.71); Custom QA note"
+    assert i18n.localize_flag_reason("vi", mixed) == "Độ tin thấp (0.71); Custom QA note"
+    assert i18n.localize_flag_reason("zh", mixed) == "置信度低 (0.71); Custom QA note"
+
+    for lang in SUPPORTED_LANGUAGES:
+        assert i18n.localize_flag_reason(lang, "Manual review requested") == "Manual review requested"
+        assert i18n.localize_flag_reason(lang, "") == ""
+        assert i18n.localize_flag_reason(lang, "   ") == ""
+
+
+def test_i18n_contains_zero_unused_dead_keys_and_has_backdrop_keys() -> None:
+    dead_keys = (
+        "author_credit",
+        "btn_export",
+        "btn_star_github",
+        "dlg_error_title",
+        "tip_play_pause",
+        "trim_clear",
+    )
+    for lang in SUPPORTED_LANGUAGES:
+        for dead_key in dead_keys:
+            assert dead_key not in TRANSLATIONS[lang], f"Dead key {dead_key!r} still in {lang}"
+
+    backdrop_keys = {
+        "appearance_label": ("Appearance", "Giao diện", "外观"),
+        "backdrop_mica": ("Mica", "Mica", "Mica"),
+        "backdrop_mica_alt": ("Mica Alt", "Mica Alt", "Mica Alt"),
+        "backdrop_acrylic": ("Acrylic", "Acrylic", "亚克力"),
+        "backdrop_solid": ("Solid Dark", "Tối đặc", "纯色深色"),
+    }
+    for key, (en_val, vi_val, zh_val) in backdrop_keys.items():
+        assert TRANSLATIONS["en"][key] == en_val
+        assert TRANSLATIONS["vi"][key] == vi_val
+        assert TRANSLATIONS["zh"][key] == zh_val
+
+    src_root = Path(__file__).resolve().parents[1] / "src" / "muzhen"
+    referenced_literals: set[str] = set()
+    for py_path in src_root.rglob("*.py"):
+        tree = ast.parse(py_path.read_text(encoding="utf-8"))
+        if py_path.name == "i18n.py":
+            for node in tree.body:
+                if isinstance(node, ast.FunctionDef):
+                    for sub in ast.walk(node):
+                        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                            referenced_literals.add(sub.value)
+        else:
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    referenced_literals.add(node.value)
+
+    planned_v230_backdrop = set(backdrop_keys.keys())
+    unused = set(TRANSLATIONS["en"].keys()) - referenced_literals - planned_v230_backdrop
+    assert unused == set(), f"Unused i18n keys found: {sorted(unused)}"

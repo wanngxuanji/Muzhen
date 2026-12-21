@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import locale
+import re
 from typing import Any
 
 from PySide6.QtCore import QLocale
@@ -45,6 +46,11 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "output_browse_tip": "Select output folder",
         "language_label": "Language",
         "lang_auto": "Auto",
+        "appearance_label": "Appearance",
+        "backdrop_mica": "Mica",
+        "backdrop_mica_alt": "Mica Alt",
+        "backdrop_acrylic": "Acrylic",
+        "backdrop_solid": "Solid Dark",
         "discord_rpc": "Discord RPC",
         "rpc_on": "On",
         "rpc_off": "Off",
@@ -98,10 +104,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "test_frame_tip": "Run text filter & OCR preview on the current frame",
         "trim_in": "In",
         "trim_out": "Out",
-        "trim_clear": "Clear",
         "trim_full": "Full episode",
         "tip_seek_start": "Go to start (Home)",
-        "tip_play_pause": "Play / Pause preview (Space)",
         "tip_play": "Play preview (Space)",
         "tip_pause": "Pause preview (Space)",
         "tip_step_back": "Step back 1 frame — hold to scrub (← / , / <)",
@@ -112,7 +116,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "tip_trim_in": "Set In point at current frame (I)",
         "tip_trim_out": "Set Out point at current frame (O)",
         "tip_trim_clear": "Clear In/Out trim range to scan full episode",
-        "btn_export": "Export",
         "btn_export_formats": "Export {formats}",
         "btn_no_format": "No format",
         "open_out_dir_tip": "Open output folder",
@@ -120,8 +123,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "tip_check_updates": "Check for updates",
         "btn_update_available": "Update v{version}",
         "tip_update_available": "View available update and changelog",
-        "author_credit": "by wanngxuanji",
-        "btn_star_github": "★ Star",
         "star_github_tip": "Star Muzhen on GitHub",
         "update_dialog_title": "Update Available — Muzhen",
         "update_dialog_header": "A new version of Muzhen is available",
@@ -169,6 +170,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "badge_too_short": "Too short",
         "badge_overlap": "Overlap",
         "flag_needs_review": "Needs review",
+        "flag_low_conf": "Low confidence",
+        "flag_suspicious_chars": "Suspicious chars",
+        "flag_confusable_ascii": "Confusable ASCII",
         "btn_jump_start": "Start",
         "btn_jump_end": "End",
         "btn_snap_in": "In",
@@ -197,7 +201,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         ),
         "dlg_overwrite_title": "Confirm Overwrite",
         "dlg_overwrite_body": "The following files already exist:\n{names}\n\nOverwrite them?",
-        "dlg_error_title": "Error",
         "dlg_no_format_title": "No Format Selected",
         "dlg_no_format_body": "Please select at least one export format.",
         "dlg_no_cues_title": "No Subtitles to Export",
@@ -234,6 +237,11 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "output_browse_tip": "Chọn thư mục xuất",
         "language_label": "Ngôn ngữ",
         "lang_auto": "Tự động",
+        "appearance_label": "Giao diện",
+        "backdrop_mica": "Mica",
+        "backdrop_mica_alt": "Mica Alt",
+        "backdrop_acrylic": "Acrylic",
+        "backdrop_solid": "Tối đặc",
         "discord_rpc": "Discord RPC",
         "rpc_on": "Bật",
         "rpc_off": "Tắt",
@@ -287,10 +295,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "test_frame_tip": "Chạy bộ lọc chữ và xem trước OCR trên khung hình hiện tại",
         "trim_in": "Vào",
         "trim_out": "Ra",
-        "trim_clear": "Xóa",
         "trim_full": "Toàn tập",
         "tip_seek_start": "Về đầu video (Home)",
-        "tip_play_pause": "Phát / Tạm dừng xem trước (Space)",
         "tip_play": "Phát xem trước (Space)",
         "tip_pause": "Tạm dừng xem trước (Space)",
         "tip_step_back": "Lùi 1 khung hình — giữ để tua (← / , / <)",
@@ -301,7 +307,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "tip_trim_in": "Đặt điểm Vào tại khung hiện tại (I)",
         "tip_trim_out": "Đặt điểm Ra tại khung hiện tại (O)",
         "tip_trim_clear": "Xóa vùng cắt Vào/Ra để quét toàn tập",
-        "btn_export": "Xuất",
         "btn_export_formats": "Xuất {formats}",
         "btn_no_format": "Chưa chọn",
         "open_out_dir_tip": "Mở thư mục xuất",
@@ -309,8 +314,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "tip_check_updates": "Kiểm tra cập nhật",
         "btn_update_available": "Cập nhật v{version}",
         "tip_update_available": "Xem bản cập nhật và thay đổi",
-        "author_credit": "bởi wanngxuanji",
-        "btn_star_github": "★ Star",
         "star_github_tip": "Tặng sao cho Muzhen trên GitHub",
         "update_dialog_title": "Có bản cập nhật — Muzhen",
         "update_dialog_header": "Đã có phiên bản Muzhen mới",
@@ -358,6 +361,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "badge_too_short": "Quá ngắn",
         "badge_overlap": "Chồng lấp",
         "flag_needs_review": "Cần kiểm tra",
+        "flag_low_conf": "Độ tin thấp",
+        "flag_suspicious_chars": "Ký tự đáng ngờ",
+        "flag_confusable_ascii": "Ký tự ASCII dễ nhầm",
         "btn_jump_start": "Đầu",
         "btn_jump_end": "Cuối",
         "btn_snap_in": "Vào",
@@ -388,7 +394,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         ),
         "dlg_overwrite_title": "Xác nhận ghi đè",
         "dlg_overwrite_body": "Các tệp sau đã tồn tại:\n{names}\n\nGhi đè chúng?",
-        "dlg_error_title": "Lỗi",
         "dlg_no_format_title": "Chưa chọn định dạng",
         "dlg_no_format_body": "Vui lòng chọn ít nhất một định dạng xuất.",
         "dlg_no_cues_title": "Không có phụ đề để xuất",
@@ -422,6 +427,11 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "output_browse_tip": "选择输出目录",
         "language_label": "语言",
         "lang_auto": "自动",
+        "appearance_label": "外观",
+        "backdrop_mica": "Mica",
+        "backdrop_mica_alt": "Mica Alt",
+        "backdrop_acrylic": "亚克力",
+        "backdrop_solid": "纯色深色",
         "discord_rpc": "Discord RPC",
         "rpc_on": "开启",
         "rpc_off": "关闭",
@@ -475,10 +485,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "test_frame_tip": "对当前帧运行字幕过滤与 OCR 预览",
         "trim_in": "入点",
         "trim_out": "出点",
-        "trim_clear": "清除",
         "trim_full": "全片",
         "tip_seek_start": "跳到开头 (Home)",
-        "tip_play_pause": "播放 / 暂停预览 (Space)",
         "tip_play": "播放预览 (Space)",
         "tip_pause": "暂停预览 (Space)",
         "tip_step_back": "后退 1 帧 — 长按连续滑动 (← / , / <)",
@@ -489,7 +497,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "tip_trim_in": "在当前帧设置入点 (I)",
         "tip_trim_out": "在当前帧设置出点 (O)",
         "tip_trim_clear": "清除入/出点范围以扫描全片",
-        "btn_export": "导出",
         "btn_export_formats": "导出 {formats}",
         "btn_no_format": "未选格式",
         "open_out_dir_tip": "打开输出目录",
@@ -497,8 +504,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "tip_check_updates": "检查更新",
         "btn_update_available": "更新 v{version}",
         "tip_update_available": "查看可用更新与更新日志",
-        "author_credit": "作者 wanngxuanji",
-        "btn_star_github": "★ Star",
         "star_github_tip": "在 GitHub 上为 Muzhen 点亮 Star",
         "update_dialog_title": "发现新版本 — Muzhen",
         "update_dialog_header": "Muzhen 有新版本可用",
@@ -546,6 +551,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "badge_too_short": "过短",
         "badge_overlap": "重叠",
         "flag_needs_review": "待复核",
+        "flag_low_conf": "置信度低",
+        "flag_suspicious_chars": "可疑字符",
+        "flag_confusable_ascii": "易混淆 ASCII",
         "btn_jump_start": "开头",
         "btn_jump_end": "结尾",
         "btn_snap_in": "入点",
@@ -573,7 +581,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "dlg_unsaved_body": "字幕表中存在未导出的修改。\n是否放弃这些修改并继续？",
         "dlg_overwrite_title": "确认覆盖",
         "dlg_overwrite_body": "以下文件已存在：\n{names}\n\n是否覆盖？",
-        "dlg_error_title": "错误",
         "dlg_no_format_title": "未选择格式",
         "dlg_no_format_body": "请至少选择一种导出格式。",
         "dlg_no_cues_title": "没有可导出的字幕",
@@ -624,3 +631,48 @@ def tr(lang: str, key: str, **kwargs: Any) -> str:
     if kwargs:
         return template.format(**kwargs)
     return template
+
+
+_FLAG_LOW_CONF_RE = re.compile(r"^Low confidence(?:\s*\((.+)\))?$", re.IGNORECASE)
+_FLAG_SUSPICIOUS_RE = re.compile(r"^Suspicious chars(?:\s*:\s*(.+))?$", re.IGNORECASE)
+_FLAG_CONFUSABLE_RE = re.compile(r"^Confusable ASCII(?:\s*:\s*(.+))?$", re.IGNORECASE)
+
+
+def localize_flag_reason(lang: str, raw_reason: str) -> str:
+    """Translate canonical English QA flag reason segments into the requested UI language."""
+    if not isinstance(raw_reason, str) or not raw_reason.strip():
+        return ""
+    localized_parts: list[str] = []
+    for raw_part in raw_reason.split(";"):
+        part = raw_part.strip()
+        if not part:
+            continue
+        match = _FLAG_LOW_CONF_RE.match(part)
+        if match is not None:
+            detail = match.group(1)
+            label = tr(lang, "flag_low_conf")
+            if detail is not None and detail.strip():
+                localized_parts.append(f"{label} ({detail.strip()})")
+            else:
+                localized_parts.append(label)
+            continue
+        match = _FLAG_SUSPICIOUS_RE.match(part)
+        if match is not None:
+            chars = match.group(1)
+            label = tr(lang, "flag_suspicious_chars")
+            if chars is not None and chars.strip():
+                localized_parts.append(f"{label}: {chars.strip()}")
+            else:
+                localized_parts.append(label)
+            continue
+        match = _FLAG_CONFUSABLE_RE.match(part)
+        if match is not None:
+            chars = match.group(1)
+            label = tr(lang, "flag_confusable_ascii")
+            if chars is not None and chars.strip():
+                localized_parts.append(f"{label}: {chars.strip()}")
+            else:
+                localized_parts.append(label)
+            continue
+        localized_parts.append(part)
+    return "; ".join(localized_parts)

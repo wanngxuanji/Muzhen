@@ -870,7 +870,7 @@ def test_adjacent_one_frame_spans_are_kept_while_isolated_40ms_flash_is_dropped(
 def test_compute_tight_signature_skips_unused_fullres_patch_and_uses_640x64_roi_gray(monkeypatch):
     """_compute_tight_signature must skip redundant full-res _extract_patch_features, build a
     640x64 roi_gray with appropriate interpolation, and preserve 1080p 2-char discrimination."""
-    import muzhen.core.deep_extractor as de
+    import muzhen.core.span_detector as sd
 
     h, w = 108, 1536
     short_box = (0.45, 0.20, 0.55, 0.82)
@@ -907,14 +907,14 @@ def test_compute_tight_signature_skips_unused_fullres_patch_and_uses_640x64_roi_
     roi_b = _draw_1080p_two_char_roi(variant=1, bg_shift=0)
 
     extract_calls = {"count": 0}
-    orig_extract = de._extract_patch_features
+    orig_extract = sd._extract_patch_features
 
     def _spy_extract(*args, **kwargs):
         extract_calls["count"] += 1
         return orig_extract(*args, **kwargs)
 
     resize_interps: list[int] = []
-    orig_resize = de.cv2.resize
+    orig_resize = sd.cv2.resize
 
     def _spy_resize(src, dsize, *args, **kwargs):
         if "interpolation" in kwargs:
@@ -923,8 +923,8 @@ def test_compute_tight_signature_skips_unused_fullres_patch_and_uses_640x64_roi_
             resize_interps.append(int(args[2]))
         return orig_resize(src, dsize, *args, **kwargs)
 
-    monkeypatch.setattr(de, "_extract_patch_features", _spy_extract)
-    monkeypatch.setattr(de.cv2, "resize", _spy_resize)
+    monkeypatch.setattr(sd, "_extract_patch_features", _spy_extract)
+    monkeypatch.setattr(sd.cv2, "resize", _spy_resize)
 
     sig_a = _compute_tight_signature(roi_a1, [short_box])
     assert extract_calls["count"] == 0
@@ -1239,3 +1239,23 @@ def test_stage2_subgroups_stop_at_evaluated_none_gap_and_alternating_sandwich_sa
     assert [s.text for s in segs] == ["第一句台词", "第二句台词"]
     assert segs[0].end_ms <= frame_pts_ms[6]
     assert segs[1].start_ms == frame_pts_ms[12]
+
+
+def test_deep_extractor_facade_reexports_span_detector_and_span_voter():
+    from muzhen.core import deep_extractor, span_detector, span_voter
+
+    assert span_detector.TightSignature is deep_extractor.TightSignature
+    assert span_detector._CompressedSample is deep_extractor._CompressedSample
+    assert span_detector._DetectedSpan is deep_extractor._DetectedSpan
+    assert span_detector._compute_tight_signature is deep_extractor._compute_tight_signature
+    assert span_detector._extract_patch_features is deep_extractor._extract_patch_features
+    assert span_detector._tight_signatures_same_cue is deep_extractor._tight_signatures_same_cue
+    assert span_detector.detect_subtitle_spans is deep_extractor.detect_subtitle_spans
+
+    assert span_voter._FrameVote is deep_extractor._FrameVote
+    assert span_voter._VoteCluster is deep_extractor._VoteCluster
+    assert span_voter._choose_majority_vote is deep_extractor._choose_majority_vote
+    assert span_voter._find_sandwich_noise is deep_extractor._find_sandwich_noise
+    assert span_voter._is_strict_same_cue is deep_extractor._is_strict_same_cue
+    assert span_voter.recognize_spans_with_voting is deep_extractor.recognize_spans_with_voting
+    assert callable(deep_extractor.extract_subtitles_deep)
