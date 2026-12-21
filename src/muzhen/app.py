@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 from datetime import datetime
+import importlib
 import os
 from pathlib import Path
 import sys
@@ -13,6 +14,36 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from muzhen.core import paths as runtime_paths
 from muzhen.ui.main_window import MainWindow
 from muzhen.ui.theme import apply_studio_theme
+
+_SMOKE_TEST_REQUIRED_MODULES: tuple[str, ...] = (
+    "rapidocr",
+    "omegaconf",
+    "yaml",
+    "pyclipper",
+    "shapely",
+    "colorlog",
+    "PySide6.QtMultimedia",
+)
+_SMOKE_TEST_RAPIDOCR_CONFIGS: tuple[str, ...] = (
+    "default_models.yaml",
+    "config.yaml",
+)
+
+
+def _verify_smoke_test_runtime() -> None:
+    rapidocr_mod = None
+    for mod_name in _SMOKE_TEST_REQUIRED_MODULES:
+        mod = importlib.import_module(mod_name)
+        if mod_name == "rapidocr":
+            rapidocr_mod = mod
+    rapidocr_file = getattr(rapidocr_mod, "__file__", None)
+    if not isinstance(rapidocr_file, str) or not rapidocr_file.strip():
+        raise RuntimeError("RapidOCR module path (__file__) could not be resolved")
+    rapidocr_dir = Path(rapidocr_file).resolve().parent
+    for cfg_name in _SMOKE_TEST_RAPIDOCR_CONFIGS:
+        cfg_path = rapidocr_dir / cfg_name
+        if not cfg_path.is_file():
+            raise RuntimeError(f"RapidOCR config file not found: {cfg_path}")
 
 
 def _crash_log_path() -> Path:
@@ -70,11 +101,12 @@ def main(argv: list[str] | None = None) -> int:
             app.setWindowIcon(icon)
 
         if smoke_test:
+            _verify_smoke_test_runtime()
             assets_dir = runtime_paths.get_ui_assets_dir()
             if not assets_dir.is_dir():
                 raise RuntimeError(f"UI assets directory not found: {assets_dir}")
             runtime_paths.get_models_dir()
-            window = MainWindow(auto_check_updates=False)
+            window = MainWindow(auto_check_updates=False, enable_discord_rpc=False)
             if not icon.isNull():
                 window.setWindowIcon(icon)
             if not app.styleSheet().strip():

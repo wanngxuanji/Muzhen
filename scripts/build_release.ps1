@@ -25,6 +25,9 @@ try {
     if ([string]::IsNullOrWhiteSpace($Version)) {
         throw "Resolved version is empty"
     }
+    if ($Version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
+        throw "Invalid semantic version: '$Version'"
+    }
 
     $venvPyInstaller = Join-Path $repoRoot ".venv\Scripts\pyinstaller.exe"
     if (Test-Path -LiteralPath $venvPyInstaller) {
@@ -106,15 +109,23 @@ try {
 
     if (-not $SkipSmokeTest) {
         $previousPlatform = $env:QT_QPA_PLATFORM
+        $previousDataDir = $env:MUZHEN_DATA_DIR
+        $smokeDataDir = Join-Path ([System.IO.Path]::GetTempPath()) ("muzhen-smoke-" + [guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Force -Path $smokeDataDir | Out-Null
         $env:QT_QPA_PLATFORM = "offscreen"
+        $env:MUZHEN_DATA_DIR = $smokeDataDir
         try {
             $smokeProc = Start-Process -FilePath $exePath -ArgumentList "--smoke-test" -WorkingDirectory $distDir -Wait -PassThru
             if ($smokeProc.ExitCode -ne 0) {
+                $crashLogCandidates = @((Join-Path $smokeDataDir "crash.log"))
                 if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-                    $crashLogPath = Join-Path $env:LOCALAPPDATA "Muzhen\crash.log"
+                    $crashLogCandidates += (Join-Path $env:LOCALAPPDATA "Muzhen\crash.log")
+                }
+                foreach ($crashLogPath in $crashLogCandidates) {
                     if (Test-Path -LiteralPath $crashLogPath) {
                         Write-Output "Recent crash.log lines ($crashLogPath):"
                         Get-Content -LiteralPath $crashLogPath -Tail 80 -Encoding UTF8 | ForEach-Object { Write-Output $_ }
+                        break
                     }
                 }
                 throw "Smoke test failed with exit code $($smokeProc.ExitCode)"
@@ -124,6 +135,14 @@ try {
                 Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
             } else {
                 $env:QT_QPA_PLATFORM = $previousPlatform
+            }
+            if ($null -eq $previousDataDir) {
+                Remove-Item Env:MUZHEN_DATA_DIR -ErrorAction SilentlyContinue
+            } else {
+                $env:MUZHEN_DATA_DIR = $previousDataDir
+            }
+            if (Test-Path -LiteralPath $smokeDataDir) {
+                Remove-Item -LiteralPath $smokeDataDir -Recurse -Force -ErrorAction SilentlyContinue
             }
         }
     }

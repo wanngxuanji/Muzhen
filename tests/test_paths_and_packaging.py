@@ -182,3 +182,134 @@ def test_pytest_isolates_app_data_dir_from_host_localappdata() -> None:
 
     data_dir = paths.get_app_data_dir(create=False)
     assert "muzhen_test_appdata" in str(data_dir).lower()
+
+
+def test_package_version_parity_across_pyproject_init_and_discord_rpc() -> None:
+    import tomllib
+    import muzhen
+    from muzhen.core.discord_rpc import DiscordRpcClient, PresenceState, build_activity_payload
+
+    repo_root = Path(__file__).resolve().parent.parent
+    pyproject_data = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    pyproject_version = pyproject_data["project"]["version"]
+
+    assert muzhen.__version__ == pyproject_version
+    client = DiscordRpcClient(transport_factory=lambda: None)
+    assert client._app_version == pyproject_version
+    payload = build_activity_payload(PresenceState())
+    assert payload["assets"]["large_text"] == f"Muzhen v{pyproject_version}"
+
+
+def test_smoke_test_verifies_rapidocr_imports_and_skips_discord_rpc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import importlib
+    from types import SimpleNamespace
+    from PySide6.QtWidgets import QApplication
+    import muzhen.app as app_mod
+
+    monkeypatch.setenv("MUZHEN_DATA_DIR", str(tmp_path / "smoke_data"))
+    monkeypatch.delenv("MUZHEN_MODELS_DIR", raising=False)
+
+    def fail_if_exec_called(_self: QApplication) -> int:
+        raise AssertionError("QApplication.exec must not be called in --smoke-test mode")
+
+    monkeypatch.setattr(QApplication, "exec", fail_if_exec_called)
+
+    init_kwargs: list[dict[str, object]] = []
+    real_main_window = app_mod.MainWindow
+
+    class _SpyMainWindow(real_main_window):
+        def __init__(self, *args, **kwargs) -> None:
+            init_kwargs.append(dict(kwargs))
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(app_mod, "MainWindow", _SpyMainWindow)
+
+    imported_modules: list[str] = []
+    real_import_module = importlib.import_module
+
+    def tracking_import(name: str, package: str | None = None):
+        imported_modules.append(name)
+        return real_import_module(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", tracking_import)
+
+    rc = app_mod.main(["--smoke-test"])
+    assert rc == 0
+    assert len(init_kwargs) == 1
+    assert init_kwargs[0].get("auto_check_updates") is False
+    assert init_kwargs[0].get("enable_discord_rpc") is False
+    for required_mod in (
+        "rapidocr",
+        "omegaconf",
+        "yaml",
+        "pyclipper",
+        "shapely",
+        "colorlog",
+        "PySide6.QtMultimedia",
+    ):
+        assert required_mod in imported_modules
+
+    def missing_pyclipper_import(name: str, package: str | None = None):
+        if name == "pyclipper":
+            raise ModuleNotFoundError("No module named 'pyclipper'")
+        return real_import_module(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", missing_pyclipper_import)
+    capsys.readouterr()
+    rc_missing_mod = app_mod.main(["--smoke-test"])
+    err_missing_mod = capsys.readouterr().err
+    assert rc_missing_mod == 1
+    assert "pyclipper" in err_missing_mod
+
+    fake_rapidocr_dir = tmp_path / "fake_rapidocr"
+    fake_rapidocr_dir.mkdir()
+    fake_init = fake_rapidocr_dir / "__init__.py"
+    fake_init.write_text("", encoding="utf-8")
+    (fake_rapidocr_dir / "default_models.yaml").write_text("", encoding="utf-8")
+
+    def fake_rapidocr_import(name: str, package: str | None = None):
+        if name == "rapidocr":
+            return SimpleNamespace(__file__=str(fake_init))
+        return real_import_module(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", fake_rapidocr_import)
+    rc_missing_cfg = app_mod.main(["--smoke-test"])
+    err_missing_cfg = capsys.readouterr().err
+    assert rc_missing_cfg == 1
+    assert "config.yaml" in err_missing_cfg
+
+    (fake_rapidocr_dir / "config.yaml").write_text("", encoding="utf-8")
+    (fake_rapidocr_dir / "default_models.yaml").unlink()
+    rc_missing_default = app_mod.main(["--smoke-test"])
+    err_missing_default = capsys.readouterr().err
+    assert rc_missing_default == 1
+    assert "default_models.yaml" in err_missing_default
+
+
+def test_startup_crash_writes_crash_log_and_returns_nonzero_in_smoke_test(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import muzhen.app as app_mod
+
+    crash_data_dir = tmp_path / "crash_data"
+    monkeypatch.setenv("MUZHEN_DATA_DIR", str(crash_data_dir))
+    monkeypatch.delenv("MUZHEN_MODELS_DIR", raising=False)
+
+    def fail_window(*_args, **_kwargs):
+        raise RuntimeError("injected smoke startup crash")
+
+    monkeypatch.setattr(app_mod, "MainWindow", fail_window)
+
+    rc = app_mod.main(["--smoke-test"])
+    err_text = capsys.readouterr().err
+
+    assert rc == 1
+    assert "Traceback" in err_text
+    assert "injected smoke startup crash" in err_text
+    crash_log = crash_data_dir / "crash.log"
+    assert crash_log.is_file()
+    log_text = crash_log.read_text(encoding="utf-8")
+    assert "Muzhen startup crash" in log_text
+    assert "injected smoke startup crash" in log_text

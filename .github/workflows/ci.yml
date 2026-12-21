@@ -11,18 +11,26 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
-    name: Windows Python 3.11 Tests
+    name: Windows Python ${{ matrix.python-version }} Tests
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
+      - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python-version }}
           cache: "pip"
 
       - name: Install dependencies
@@ -30,6 +38,14 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
+
+      - name: Cache RapidOCR models
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.pythonLocation }}\Lib\site-packages\rapidocr\models
+          key: rapidocr-models-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            rapidocr-models-${{ runner.os }}-py${{ matrix.python-version }}-
 
       - name: Run test suite
         shell: pwsh

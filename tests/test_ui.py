@@ -3946,6 +3946,287 @@ def test_review_table_find_replace_all_preserves_low_confidence_compound_flags(q
     assert table.events()[0].flag_reason == ""
 
 
+def test_retiring_update_thread_does_not_lock_workbench_controls(
+    qtbot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shiboken6
+    from muzhen.core.updater import UpdatePrefsStore
+    from muzhen.ui.i18n import tr
+    from muzhen.ui.main_window import MainWindow
+
+    ep = tmp_path / "update_retire_ep.mp4"
+    _make_synthetic_subtitle_mp4(ep, width=640, height=360, fps=25, duration_sec=0.8)
+
+    check_started = threading.Event()
+    release_check = threading.Event()
+
+    def slow_check(_current_version: str):
+        check_started.set()
+        release_check.wait(timeout=10.0)
+        return None
+
+    cfg_dir = tmp_path / "cfg"
+    window = MainWindow(
+        preset_store=PresetStore(config_dir=cfg_dir),
+        update_prefs_store=UpdatePrefsStore(path=cfg_dir / "settings.json"),
+        update_check_fn=slow_check,
+        auto_check_updates=False,
+        language="en",
+    )
+    qtbot.addWidget(window)
+    window.show()
+    window.load_video(ep)
+
+    update_thread = None
+    orig_wait = None
+    try:
+        assert window.check_for_updates_async(manual=False) is True
+        assert check_started.wait(timeout=5.0)
+
+        update_thread = window._update_thread
+        update_worker = window._update_worker
+        assert update_thread is not None and update_worker is not None
+
+        delete_events: list[tuple[str, bool]] = []
+        wait_calls: list[tuple[object, ...]] = []
+        orig_thread_delete = update_thread.deleteLater
+        orig_worker_delete = update_worker.deleteLater
+        orig_wait = update_thread.wait
+
+        monkeypatch.setattr(
+            update_thread,
+            "deleteLater",
+            lambda: (
+                delete_events.append(("thread", update_thread.isRunning())),
+                orig_thread_delete(),
+            )[1],
+        )
+        monkeypatch.setattr(
+            update_worker,
+            "deleteLater",
+            lambda: (
+                delete_events.append(("worker", update_thread.isRunning())),
+                orig_worker_delete(),
+            )[1],
+        )
+
+        def tracked_wait(*args):
+            wait_calls.append(args)
+            if args == (5000,):
+                return False
+            return orig_wait(*args)
+
+        monkeypatch.setattr(update_thread, "wait", tracked_wait)
+
+        window._cleanup_update_worker()
+        window._update_controls_state()
+
+        assert wait_calls
+        assert all(
+            len(call) == 1 and isinstance(call[0], int) and 0 < call[0] <= 300
+            for call in wait_calls
+        )
+        assert window._update_thread is None
+        assert window._update_worker is None
+        assert update_thread in window._retiring_update_threads
+        assert update_thread not in window._retiring_threads
+        assert window._is_running() is False
+        assert window.btn_start.isEnabled() is True
+        assert window.btn_play_pause.isEnabled() is True
+        assert window.btn_test_frame.isEnabled() is True
+        assert window.roi_canvas.isEnabled() is True
+        assert window._status_key != "status_cleaning_worker"
+        assert window.status_label.text() != tr("en", "status_cleaning_worker")
+        assert delete_events == []
+
+        window.load_video(ep)
+        assert window._status_key != "status_cleaning_worker"
+        assert window.btn_start.isEnabled() is True
+        assert window.btn_play_pause.isEnabled() is True
+        assert window.btn_test_frame.isEnabled() is True
+        assert window.roi_canvas.isEnabled() is True
+
+        release_check.set()
+        qtbot.waitUntil(
+            lambda: update_thread not in window._retiring_update_threads,
+            timeout=5000,
+        )
+        assert ("worker", False) in delete_events
+        assert ("thread", False) in delete_events
+        assert (not shiboken6.isValid(update_thread)) or (not update_thread.isRunning())
+    finally:
+        release_check.set()
+        if update_thread is not None and orig_wait is not None and shiboken6.isValid(update_thread):
+            if update_thread.isRunning():
+                orig_wait(5000)
+        window.close()
+
+
+def test_close_event_uses_bounded_wait_for_retiring_threads(
+    qtbot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shiboken6
+    from muzhen.core.updater import UpdatePrefsStore
+    import muzhen.ui.main_window as mw_mod
+    from muzhen.ui.main_window import MainWindow
+
+    ep = tmp_path / "bounded_close_ep.mp4"
+    _make_synthetic_subtitle_mp4(
+        ep,
+        width=640,
+        height=360,
+        fps=25,
+        duration_sec=0.8,
+        cues=((100, 700, "关闭测试"),),
+    )
+
+    ocr_entered = threading.Event()
+    release_ocr = threading.Event()
+    update_entered = threading.Event()
+    release_update = threading.Event()
+
+    def slow_ocr(_img: np.ndarray):
+        ocr_entered.set()
+        release_ocr.wait(timeout=10.0)
+        return ([[[[0, 0], [80, 0], [80, 24], [0, 24]], "关闭测试", 0.96]], [0.01])
+
+    def slow_update(_current_version: str):
+        update_entered.set()
+        release_update.wait(timeout=10.0)
+        return None
+
+    cfg_dir = tmp_path / "cfg"
+    pipeline = ExtractionPipeline(ocr_engine=OcrEngine(ocr_callable=slow_ocr))
+    window = MainWindow(
+        preset_store=PresetStore(config_dir=cfg_dir),
+        pipeline=pipeline,
+        update_prefs_store=UpdatePrefsStore(path=cfg_dir / "settings.json"),
+        update_check_fn=slow_update,
+        auto_check_updates=False,
+        language="en",
+    )
+    qtbot.addWidget(window)
+    window.show()
+    window.load_video(ep)
+
+    extract_thread = None
+    update_thread = None
+    orig_extract_wait = None
+    orig_update_wait = None
+    try:
+        window.btn_start.click()
+        assert ocr_entered.wait(timeout=5.0)
+        assert window.check_for_updates_async(manual=False) is True
+        assert update_entered.wait(timeout=5.0)
+
+        extract_thread = window._worker_thread
+        update_thread = window._update_thread
+        assert extract_thread is not None and update_thread is not None
+
+        orig_extract_wait = extract_thread.wait
+        orig_update_wait = update_thread.wait
+
+        monkeypatch.setattr(extract_thread, "wait", lambda *_args: False)
+        monkeypatch.setattr(update_thread, "wait", lambda *_args: False)
+
+        window._cleanup_worker()
+        window._cleanup_update_worker()
+        assert extract_thread in window._retiring_threads
+
+        extract_close_waits: list[tuple[object, ...]] = []
+        update_close_waits: list[tuple[object, ...]] = []
+
+        def record_extract_wait(*args):
+            extract_close_waits.append(args)
+            return False
+
+        def record_update_wait(*args):
+            update_close_waits.append(args)
+            return False
+
+        monkeypatch.setattr(extract_thread, "wait", record_extract_wait)
+        monkeypatch.setattr(update_thread, "wait", record_update_wait)
+
+        window.close()
+
+        assert extract_close_waits
+        assert all(
+            len(call) == 1 and isinstance(call[0], int) and 0 < call[0] <= 1500
+            for call in extract_close_waits
+        )
+        assert update_close_waits
+        assert all(
+            len(call) == 1 and isinstance(call[0], int) and 0 < call[0] <= 300
+            for call in update_close_waits
+        )
+        assert window._retiring_threads == []
+        assert window._retiring_update_threads == []
+        assert extract_thread.parent() is None
+        assert update_thread.parent() is None
+        assert extract_thread in mw_mod._DETACHED_THREADS
+        assert update_thread in mw_mod._DETACHED_THREADS
+
+        monkeypatch.setattr(extract_thread, "wait", orig_extract_wait)
+        monkeypatch.setattr(update_thread, "wait", orig_update_wait)
+        release_ocr.set()
+        release_update.set()
+
+        qtbot.waitUntil(
+            lambda: (
+                extract_thread not in mw_mod._DETACHED_THREADS
+                and update_thread not in mw_mod._DETACHED_THREADS
+            ),
+            timeout=5000,
+        )
+        assert extract_thread not in mw_mod._DETACHED_WORKERS
+        assert update_thread not in mw_mod._DETACHED_WORKERS
+        assert (not shiboken6.isValid(extract_thread)) or (not extract_thread.isRunning())
+        assert (not shiboken6.isValid(update_thread)) or (not update_thread.isRunning())
+    finally:
+        release_ocr.set()
+        release_update.set()
+        if extract_thread is not None and orig_extract_wait is not None and shiboken6.isValid(extract_thread):
+            if extract_thread.isRunning():
+                orig_extract_wait(5000)
+        if update_thread is not None and orig_update_wait is not None and shiboken6.isValid(update_thread):
+            if update_thread.isRunning():
+                orig_update_wait(5000)
+
+
+def test_enable_discord_rpc_false_does_not_start_rpc_client(
+    qtbot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from muzhen.core.discord_rpc import DiscordRpcClient
+    from muzhen.core.updater import UpdatePrefsStore
+    from muzhen.ui.main_window import MainWindow
+
+    rpc = DiscordRpcClient(transport_factory=lambda: None)
+    cfg1 = tmp_path / "cfg1"
+    window1 = MainWindow(
+        preset_store=PresetStore(config_dir=cfg1),
+        update_prefs_store=UpdatePrefsStore(path=cfg1 / "settings.json"),
+        discord_rpc=rpc,
+        auto_check_updates=False,
+        enable_discord_rpc=False,
+    )
+    qtbot.addWidget(window1)
+    assert rpc.is_running is False
+    assert window1._discord_rpc.is_running is False
+    window1.close()
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    cfg2 = tmp_path / "cfg2"
+    window2 = MainWindow(
+        preset_store=PresetStore(config_dir=cfg2),
+        update_prefs_store=UpdatePrefsStore(path=cfg2 / "settings.json"),
+        auto_check_updates=False,
+        enable_discord_rpc=False,
+    )
+    qtbot.addWidget(window2)
+    assert window2._discord_rpc.is_running is False
+    window2.close()
+
+
 
 
 

@@ -85,6 +85,50 @@ from muzhen.ui.review_table import ReviewTable, _CompactButton, _ShrinkableLabel
 from muzhen.ui.roi_canvas import RoiCanvas, extract_dropped_video_path
 
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
+_CLOSE_RETIRING_WAIT_MS = 1500
+_UPDATE_RETIRING_WAIT_MS = 300
+_DETACHED_THREADS: set[QThread] = set()
+_DETACHED_WORKERS: dict[QThread, QObject | None] = {}
+
+
+def _finalize_detached_thread(thread: QThread) -> None:
+    if thread not in _DETACHED_THREADS:
+        return
+    try:
+        running = thread.isRunning()
+    except RuntimeError:
+        _DETACHED_THREADS.discard(thread)
+        _DETACHED_WORKERS.pop(thread, None)
+        return
+    if running:
+        thread.wait(200)
+        if thread.isRunning():
+            QTimer.singleShot(50, lambda t=thread: _finalize_detached_thread(t))
+            return
+    _DETACHED_THREADS.discard(thread)
+    worker = _DETACHED_WORKERS.pop(thread, None)
+    if worker is not None:
+        try:
+            worker.deleteLater()
+        except RuntimeError:
+            pass
+    try:
+        thread.deleteLater()
+    except RuntimeError:
+        pass
+
+
+def _detach_running_thread(thread: QThread, worker: QObject | None) -> None:
+    thread.setParent(None)
+    _DETACHED_THREADS.add(thread)
+    if worker is not None:
+        _DETACHED_WORKERS[thread] = worker
+    thread.finished.connect(
+        lambda t=thread: _finalize_detached_thread(t),
+        Qt.ConnectionType.QueuedConnection,
+    )
+    if not thread.isRunning():
+        _finalize_detached_thread(thread)
 
 
 def _make_divider() -> QFrame:
@@ -488,8 +532,10 @@ class MainWindow(QMainWindow):
         language: str | None = None,
         discord_rpc: DiscordRpcClient | None = None,
         delete_preset_confirm_fn: Callable[[str], bool] | None = None,
+        enable_discord_rpc: bool = True,
     ) -> None:
         super().__init__(parent)
+        self._enable_discord_rpc: bool = bool(enable_discord_rpc)
         self._preset_store = preset_store if preset_store is not None else PresetStore()
         self._pipeline = pipeline if pipeline is not None else ExtractionPipeline()
         self._overwrite_confirm_fn = overwrite_confirm_fn
@@ -557,6 +603,8 @@ class MainWindow(QMainWindow):
         )
         self._retiring_threads: list[QThread] = []
         self._retiring_workers: dict[QThread, QObject | None] = {}
+        self._retiring_update_threads: list[QThread] = []
+        self._retiring_update_workers: dict[QThread, QObject | None] = {}
         self._saved_settings_width: int = 268
         self._workbench_panels: tuple[QFrame, ...] = ()
         self._panel_titles: dict[QFrame, QLabel] = {}
@@ -607,7 +655,7 @@ class MainWindow(QMainWindow):
         self._publish_discord_presence(mode="idle", urgent=True)
 
         in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
-        if discord_rpc is not None or not in_pytest:
+        if self._enable_discord_rpc and (discord_rpc is not None or not in_pytest):
             self._discord_rpc.start()
         if auto_check_updates and (update_check_fn is not None or not in_pytest):
             self._update_startup_timer.start(1200)
@@ -3045,7 +3093,36 @@ class MainWindow(QMainWindow):
             except (RuntimeError, TypeError):
                 pass
 
-    def _cleanup_update_worker(self) -> None:
+    def _retire_update_thread(self, thread: QThread) -> None:
+        if thread not in self._retiring_update_threads or thread.isRunning():
+            return
+        self._retiring_update_threads.remove(thread)
+        worker = self._retiring_update_workers.pop(thread, None)
+        if worker is not None:
+            worker.deleteLater()
+        thread.deleteLater()
+
+    def _finalize_retiring_update_thread(self, thread: QThread) -> None:
+        if thread not in self._retiring_update_threads:
+            return
+        if thread.isRunning():
+            thread.wait(200)
+        if thread.isRunning():
+            QTimer.singleShot(
+                50,
+                self,
+                lambda t=thread: self._finalize_retiring_update_thread(t),
+            )
+            return
+        self._retire_update_thread(thread)
+
+    @Slot()
+    def _on_retiring_update_thread_finished(self) -> None:
+        sender = self.sender()
+        if isinstance(sender, QThread):
+            self._finalize_retiring_update_thread(sender)
+
+    def _cleanup_update_worker(self, *, wait_ms: int = _UPDATE_RETIRING_WAIT_MS) -> None:
         thread = self._update_thread
         worker = self._update_worker
         self._update_thread = None
@@ -3056,17 +3133,17 @@ class MainWindow(QMainWindow):
 
         if thread is not None:
             thread.quit()
-            finished = thread.wait(5000)
+            finished = thread.wait(wait_ms)
             if finished and not thread.isRunning():
                 if worker is not None:
                     worker.deleteLater()
                 thread.deleteLater()
             else:
-                self._retiring_threads.append(thread)
-                self._retiring_workers[thread] = worker
-                thread.finished.connect(self._on_retiring_thread_finished)
+                self._retiring_update_threads.append(thread)
+                self._retiring_update_workers[thread] = worker
+                thread.finished.connect(self._on_retiring_update_thread_finished)
                 if thread.isFinished() and not thread.isRunning():
-                    self._retire_thread(thread)
+                    self._retire_update_thread(thread)
         elif worker is not None:
             worker.deleteLater()
 
@@ -3080,12 +3157,36 @@ class MainWindow(QMainWindow):
         self._discord_rpc.stop()
         if self._update_startup_timer.isActive():
             self._update_startup_timer.stop()
-        self._cleanup_update_worker()
+        self._cleanup_update_worker(wait_ms=_UPDATE_RETIRING_WAIT_MS)
+        for retiring in list(self._retiring_update_threads):
+            retiring.quit()
+            retiring.wait(_UPDATE_RETIRING_WAIT_MS)
+            if not retiring.isRunning():
+                self._retire_update_thread(retiring)
+            else:
+                try:
+                    retiring.finished.disconnect(self._on_retiring_update_thread_finished)
+                except (RuntimeError, TypeError):
+                    pass
+                if retiring in self._retiring_update_threads:
+                    self._retiring_update_threads.remove(retiring)
+                worker = self._retiring_update_workers.pop(retiring, None)
+                _detach_running_thread(retiring, worker)
         self._stop_and_wait_worker()
         for retiring in list(self._retiring_threads):
             retiring.quit()
-            retiring.wait()
-            self._retire_thread(retiring)
+            retiring.wait(_CLOSE_RETIRING_WAIT_MS)
+            if not retiring.isRunning():
+                self._retire_thread(retiring)
+            else:
+                try:
+                    retiring.finished.disconnect(self._on_retiring_thread_finished)
+                except (RuntimeError, TypeError):
+                    pass
+                if retiring in self._retiring_threads:
+                    self._retiring_threads.remove(retiring)
+                worker = self._retiring_workers.pop(retiring, None)
+                _detach_running_thread(retiring, worker)
         self._close_preview_reader()
         self._clear_session_results()
         self._current_frame_bgr = None
