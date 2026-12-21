@@ -980,6 +980,13 @@ def test_studio_theme_icons_and_video_meta_badge(qtbot, tmp_path: Path):
     assert not app_icon.isNull()
     assert not app_icon.pixmap(32, 32).isNull()
 
+    assert {
+        "win_minimize",
+        "win_maximize",
+        "win_restore",
+        "win_close",
+    }.issubset(ICON_NAMES)
+
     for name in ICON_NAMES:
         icon = make_icon(name)
         assert not icon.isNull()

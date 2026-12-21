@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 import os
 from pathlib import Path
+import sys
 import threading
 import time
 from typing import Any
@@ -28,6 +29,7 @@ from PySide6.QtGui import (
     QDesktopServices,
     QDragEnterEvent,
     QDropEvent,
+    QIcon,
     QKeyEvent,
     QLinearGradient,
     QMouseEvent,
@@ -35,6 +37,7 @@ from PySide6.QtGui import (
     QPaintEvent,
     QPen,
     QRegion,
+    QShowEvent,
 )
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -95,7 +98,13 @@ from muzhen.ui.icons import make_icon
 from muzhen.ui.playback_controller import PlaybackController
 from muzhen.ui.review_table import ReviewTable, _CompactButton, _ShrinkableLabel
 from muzhen.ui.roi_canvas import RoiCanvas, extract_dropped_video_path
+from muzhen.ui.titlebar import (
+    FluentTitleBar,
+    handle_win32_frameless_native_event,
+    sync_win32_frameless_frame,
+)
 from muzhen.ui.update_dialog import UpdateDialog
+from muzhen.ui.win32_backdrop import _resolve_qpa_platform, apply_window_backdrop
 from muzhen.ui.worker_manager import (
     FrameTestWorker,
     WorkerManager,
@@ -353,6 +362,10 @@ class MainWindow(QMainWindow):
         self._language_pref: str = normalized_pref
         self._lang: str = resolve_language(self._language_pref)
         self._backdrop_mode: str = "mica"
+        self._custom_frame_enabled: bool = (
+            sys.platform == "win32" and _resolve_qpa_platform() != "offscreen"
+        )
+        self._native_frame_synced: bool = False
         self._status_key: str | None = "status_ready"
         self._status_kwargs: dict[str, Any] = {}
         self._gpu_available: bool = "directml" in OcrEngine.available_providers()
@@ -613,6 +626,9 @@ class MainWindow(QMainWindow):
         main_layout = QVBoxLayout(central)
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
+
+        self.titlebar = FluentTitleBar(version=__version__, parent=central)
+        main_layout.addWidget(self.titlebar)
 
         workbench_gutter = QWidget()
         workbench_gutter.setObjectName("workbenchGutter")
@@ -1202,6 +1218,9 @@ class MainWindow(QMainWindow):
         self._active_panel = self.monitor_panel
 
     def _connect_signals(self) -> None:
+        self.titlebar.minimize_requested.connect(self.showMinimized)
+        self.titlebar.maximize_requested.connect(self._toggle_maximize_restore)
+        self.titlebar.close_requested.connect(self.close)
         self.roi_canvas.roi_changed.connect(self._update_roi_label)
         self.roi_canvas.video_dropped.connect(self._on_video_dropped)
         self.roi_canvas.open_requested.connect(self._browse_video)
@@ -1271,6 +1290,51 @@ class MainWindow(QMainWindow):
         self.review_table.dirty_changed.connect(self._on_review_dirty_changed)
         self.review_table.events_changed.connect(self._on_review_events_changed)
         self.review_table.transport_key_forwarded.connect(self._on_review_transport_key)
+
+    def _toggle_maximize_restore(self) -> None:
+        """Toggle the main window between normal and maximized states."""
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+
+    def setWindowIcon(self, icon: QIcon) -> None:
+        """Apply the window icon to both the native window and the custom titlebar."""
+        super().setWindowIcon(icon)
+        if hasattr(self, "titlebar"):
+            self.titlebar.set_app_icon(icon)
+
+    def changeEvent(self, event: QEvent) -> None:
+        """Sync the titlebar maximize/restore glyph when window state changes."""
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange and hasattr(self, "titlebar"):
+            self.titlebar.set_maximized(self.isMaximized())
+            self.titlebar.set_maximize_hovered(False)
+
+    def showEvent(self, event: QShowEvent) -> None:
+        """Synchronize the Win32 frameless frame and DWM backdrop on first show."""
+        super().showEvent(event)
+        if self._custom_frame_enabled and not self._native_frame_synced:
+            self._native_frame_synced = True
+            hwnd = int(self.winId())
+            sync_win32_frameless_frame(hwnd)
+            apply_window_backdrop(hwnd, self._backdrop_mode)
+
+    def nativeEvent(
+        self, eventType: QByteArray | bytes, message: int
+    ) -> tuple[bool, int]:
+        """Delegate Windows non-client hit-testing and frame sizing when frameless."""
+        if self._custom_frame_enabled and hasattr(self, "titlebar"):
+            handled = handle_win32_frameless_native_event(
+                self,
+                self.titlebar,
+                eventType,
+                message,
+                toggle_maximize_cb=self._toggle_maximize_restore,
+            )
+            if handled is not None:
+                return handled
+        return super().nativeEvent(eventType, message)
 
     def selected_provider(self) -> str:
         """Return the active OCR execution provider ('directml' or 'cpu')."""
