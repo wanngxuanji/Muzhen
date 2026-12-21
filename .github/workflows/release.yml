@@ -80,7 +80,7 @@ jobs:
             }
             $ver = $tagVer
           } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) {
-            $inputVer = $env:INPUT_VERSION.Trim().TrimStart("v", "V")
+            $inputVer = ($env:INPUT_VERSION.Trim() -replace '^[vV]', '')
             if ($inputVer -notmatch $semverPattern) {
               throw "Invalid semantic version input: '$($env:INPUT_VERSION)'"
             }

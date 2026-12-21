@@ -105,10 +105,11 @@ def _reevaluate_flag_after_bulk_replace(ev: SubtitleEvent) -> None:
     ]
     suspicious = _find_suspicious_chars(ev.text)
     if suspicious:
-        retained.append(f"Suspicious chars: {''.join(suspicious)}")
-    confusable = [ch for ch in _find_confusable_ascii_in_cjk(ev.text) if ch not in suspicious]
+        retained.append(f"Suspicious chars: {' '.join(suspicious[:4])}")
+    bad_set = set(suspicious)
+    confusable = [ch for ch in _find_confusable_ascii_in_cjk(ev.text) if ch not in bad_set]
     if confusable:
-        retained.append(f"Confusable ASCII: {''.join(confusable)}")
+        retained.append(f"Confusable ASCII: {' '.join(confusable[:4])}")
     if retained:
         ev.flagged = True
         ev.flag_reason = "; ".join(retained)

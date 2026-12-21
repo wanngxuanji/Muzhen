@@ -44,8 +44,6 @@ jobs:
         with:
           path: ${{ env.pythonLocation }}\Lib\site-packages\rapidocr\models
           key: rapidocr-models-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml') }}
-          restore-keys: |
-            rapidocr-models-${{ runner.os }}-py${{ matrix.python-version }}-
 
       - name: Run test suite
         shell: pwsh

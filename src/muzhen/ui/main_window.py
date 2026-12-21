@@ -168,6 +168,7 @@ class TrimRangeSlider(QSlider):
         self._trim_in_ms: int | None = None
         self._trim_out_ms: int | None = None
         self._groove_dragging: bool = False
+        self._groove_drag_moved: bool = False
 
     def _value_from_x(self, x: float) -> int:
         min_v = self.minimum()
@@ -215,6 +216,7 @@ class TrimRangeSlider(QSlider):
             if groove.width() > 0 and not handle.contains(event.position().toPoint()):
                 target_val = self._value_from_x(event.position().x())
                 self._groove_dragging = True
+                self._groove_drag_moved = False
                 self.setSliderDown(True)
                 self.setSliderPosition(target_val)
                 self.setValue(target_val)
@@ -225,7 +227,9 @@ class TrimRangeSlider(QSlider):
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._groove_dragging:
             target_val = self._value_from_x(event.position().x())
-            self.setSliderPosition(target_val)
+            if target_val != self.sliderPosition():
+                self._groove_drag_moved = True
+                self.setSliderPosition(target_val)
             event.accept()
             return
         super().mouseMoveEvent(event)
@@ -236,9 +240,11 @@ class TrimRangeSlider(QSlider):
             and event.button() == Qt.MouseButton.LeftButton
         ):
             self._groove_dragging = False
-            target_val = self._value_from_x(event.position().x())
-            self.setSliderPosition(target_val)
-            self.setValue(target_val)
+            if self._groove_drag_moved:
+                target_val = self._value_from_x(event.position().x())
+                self.setSliderPosition(target_val)
+                self.setValue(target_val)
+            self._groove_drag_moved = False
             self.setSliderDown(False)
             event.accept()
             return
@@ -3157,7 +3163,7 @@ class MainWindow(QMainWindow):
         self._discord_rpc.stop()
         if self._update_startup_timer.isActive():
             self._update_startup_timer.stop()
-        self._cleanup_update_worker(wait_ms=_UPDATE_RETIRING_WAIT_MS)
+        self._cleanup_update_worker(wait_ms=0)
         for retiring in list(self._retiring_update_threads):
             retiring.quit()
             retiring.wait(_UPDATE_RETIRING_WAIT_MS)

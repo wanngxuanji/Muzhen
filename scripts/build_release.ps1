@@ -21,7 +21,7 @@ try {
         }
         $Version = $match.Groups[1].Value
     }
-    $Version = $Version.Trim().TrimStart("v", "V")
+    $Version = ($Version.Trim() -replace '^[vV]', '')
     if ([string]::IsNullOrWhiteSpace($Version)) {
         throw "Resolved version is empty"
     }
@@ -117,16 +117,10 @@ try {
         try {
             $smokeProc = Start-Process -FilePath $exePath -ArgumentList "--smoke-test" -WorkingDirectory $distDir -Wait -PassThru
             if ($smokeProc.ExitCode -ne 0) {
-                $crashLogCandidates = @((Join-Path $smokeDataDir "crash.log"))
-                if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-                    $crashLogCandidates += (Join-Path $env:LOCALAPPDATA "Muzhen\crash.log")
-                }
-                foreach ($crashLogPath in $crashLogCandidates) {
-                    if (Test-Path -LiteralPath $crashLogPath) {
-                        Write-Output "Recent crash.log lines ($crashLogPath):"
-                        Get-Content -LiteralPath $crashLogPath -Tail 80 -Encoding UTF8 | ForEach-Object { Write-Output $_ }
-                        break
-                    }
+                $smokeCrashLog = Join-Path $smokeDataDir "crash.log"
+                if (Test-Path -LiteralPath $smokeCrashLog) {
+                    Write-Output "Recent crash.log lines ($smokeCrashLog):"
+                    Get-Content -LiteralPath $smokeCrashLog -Tail 80 -Encoding UTF8 | ForEach-Object { Write-Output $_ }
                 }
                 throw "Smoke test failed with exit code $($smokeProc.ExitCode)"
             }

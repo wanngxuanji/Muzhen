@@ -3682,10 +3682,27 @@ def test_timeline_slider_groove_click_seeks_directly_to_clicked_ms(
     assert window.frame_slider.pageStep() >= 1000
     assert window.frame_slider.width() >= 120
 
-    mid_pt = QPoint(window.frame_slider.width() // 2, window.frame_slider.height() // 2)
+    seek_calls: list[int] = []
+    real_seek_to_ms = window.seek_to_ms
+
+    def spy_seek_to_ms(target_ms: int) -> None:
+        seek_calls.append(target_ms)
+        real_seek_to_ms(target_ms)
+
+    monkeypatch.setattr(window, "seek_to_ms", spy_seek_to_ms)
+
+    mid_x = window.frame_slider.width() // 2
+    snap_x = mid_x
+    for dx in range(0, 30):
+        cand_x = mid_x + dx
+        if (window.frame_slider._value_from_x(cand_x) % 40) not in (0, 39):
+            snap_x = cand_x
+            break
+    mid_pt = QPoint(snap_x, window.frame_slider.height() // 2)
     qtbot.mouseClick(window.frame_slider, Qt.MouseButton.LeftButton, pos=mid_pt)
     QApplication.processEvents()
     expected_mid = window._duration_ms // 2
+    assert len(seek_calls) == 1
     assert abs(window.frame_slider.value() - expected_mid) <= 200
     assert abs(window._current_rel_ms() - expected_mid) <= 200
 
@@ -3921,13 +3938,33 @@ def test_review_table_find_replace_all_preserves_low_confidence_compound_flags(q
                 thumb,
                 "Suspicious chars: §; Confusable ASCII: +",
             ),
+            SubtitleEvent(
+                4,
+                3000,
+                3800,
+                "+§¤¶†‡普通",
+                0.96,
+                True,
+                thumb,
+                "Suspicious chars: § ¤ ¶ †; Confusable ASCII: +",
+            ),
+            SubtitleEvent(
+                5,
+                4000,
+                4800,
+                "+字-键/盘",
+                0.96,
+                True,
+                thumb,
+                "Confusable ASCII: + - /",
+            ),
         ]
     )
 
     replaced = table.replace_all("+", "十")
-    assert replaced == 3
+    assert replaced == 5
 
-    ev0, ev1, ev2 = table.events()
+    ev0, ev1, ev2, ev3, ev4 = table.events()
     assert ev0.text == "十字键"
     assert ev0.flagged is True
     assert ev0.flag_reason == "Low confidence (0.72)"
@@ -3940,10 +3977,51 @@ def test_review_table_find_replace_all_preserves_low_confidence_compound_flags(q
     assert ev2.flagged is True
     assert ev2.flag_reason == "Suspicious chars: §"
 
+    assert ev3.text == "十§¤¶†‡普通"
+    assert ev3.flagged is True
+    assert ev3.flag_reason == "Suspicious chars: § ¤ ¶ †"
+
+    assert ev4.text == "十字-键/盘"
+    assert ev4.flagged is True
+    assert ev4.flag_reason == "Confusable ASCII: - /"
+
     table.table.selectRow(0)
     assert table.mark_selected_ok() is True
     assert table.events()[0].flagged is False
     assert table.events()[0].flag_reason == ""
+
+    table.set_events(
+        [
+            SubtitleEvent(
+                1,
+                100,
+                900,
+                "旧+字-键/盘I测l试",
+                0.96,
+                True,
+                thumb,
+                "Confusable ASCII: + - / I",
+            ),
+            SubtitleEvent(
+                2,
+                1000,
+                1800,
+                "旧+字|键",
+                0.96,
+                True,
+                thumb,
+                "Suspicious chars: |; Confusable ASCII: +",
+            ),
+        ]
+    )
+    assert table.replace_all("旧", "新") == 2
+    ev_a, ev_b = table.events()
+    assert ev_a.text == "新+字-键/盘I测l试"
+    assert ev_a.flagged is True
+    assert ev_a.flag_reason == "Confusable ASCII: + - / I"
+    assert ev_b.text == "新+字|键"
+    assert ev_b.flagged is True
+    assert ev_b.flag_reason == "Suspicious chars: |; Confusable ASCII: +"
 
 
 def test_retiring_update_thread_does_not_lock_workbench_controls(
@@ -4225,8 +4303,3 @@ def test_enable_discord_rpc_false_does_not_start_rpc_client(
     qtbot.addWidget(window2)
     assert window2._discord_rpc.is_running is False
     window2.close()
-
-
-
-
-
