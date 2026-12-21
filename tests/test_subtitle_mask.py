@@ -239,3 +239,60 @@ def test_temporal_stable_mask_suppresses_moving_prop_and_scores_clean_bg_higher(
     score_clean = score_candidate_frame(clean_frame, masks[1], stable)
     score_busy = score_candidate_frame(busy_frame, masks[4], stable)
     assert score_clean > score_busy
+
+
+def test_directional_outline_rejects_single_pixel_dark_ring():
+    from muzhen.core.subtitle_mask import _has_directional_outline
+
+    ring = np.ones((10, 10), dtype=bool)
+    flags = dict(
+        touches_top=False,
+        touches_bottom=False,
+        touches_left=False,
+        touches_right=False,
+    )
+
+    single_px = np.zeros((10, 10), dtype=bool)
+    single_px[0, 0] = True
+    passes, has_bilateral = _has_directional_outline(ring, single_px, **flags)
+    assert passes is False
+    assert has_bilateral is False
+
+    top_only = np.zeros((10, 10), dtype=bool)
+    top_only[0, 2:8] = True
+    passes_top, _ = _has_directional_outline(ring, top_only, **flags)
+    assert passes_top is False
+
+    bilateral = np.zeros((10, 10), dtype=bool)
+    bilateral[2:7, 0] = True
+    bilateral[2:7, 9] = True
+    passes_bi, has_bi = _has_directional_outline(ring, bilateral, **flags)
+    assert passes_bi is True
+    assert has_bi is True
+
+    top_bottom = np.zeros((10, 10), dtype=bool)
+    top_bottom[0, 2:7] = True
+    top_bottom[9, 2:7] = True
+    passes_tb, _ = _has_directional_outline(ring, top_bottom, **flags)
+    assert passes_tb is True
+
+
+def test_temporal_stable_mask_does_not_overflow_uint8_past_255_frames():
+    from muzhen.core.subtitle_mask import build_temporal_stable_mask
+
+    cfg = ExtractConfig()
+    h, w = 24, 24
+    mask_both = np.zeros((h, w), dtype=np.uint8)
+    mask_both[2:6, 2:6] = 255
+    mask_both[10:18, 10:18] = 255
+    mask_b_only = np.zeros((h, w), dtype=np.uint8)
+    mask_b_only[10:18, 10:18] = 255
+    blank = np.zeros((h, w), dtype=np.uint8)
+
+    bright_frame = np.full((h, w, 3), 240, dtype=np.uint8)
+    masks = [mask_both] * 200 + [mask_b_only] * 56 + [blank] * 4
+    frames = [bright_frame] * len(masks)
+
+    stable = build_temporal_stable_mask(frames, masks, cfg)
+    assert int(np.count_nonzero(stable[2:6, 2:6])) == 16
+    assert int(np.count_nonzero(stable[10:18, 10:18])) == 64

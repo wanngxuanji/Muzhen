@@ -1067,3 +1067,116 @@ def test_pts_less_frames_before_trim_start_are_not_anchored_prematurely(
         full_frames = list(reader.iter_full_frames_from_ms(1500))
         assert [pts for _, pts, _ in full_frames] == [1500, 1540]
         assert [int(bgr[0, 0, 0]) for _, _, bgr in full_frames] == [60, 70]
+
+
+def test_iter_roi_frames_handles_trailing_ffmpeg_error_gracefully(
+    tmp_path: Path, monkeypatch
+):
+    """Streaming decode stops cleanly on corrupt trailing packet FFmpegError and handles PTS resets."""
+    dummy_path = tmp_path / "trailing_err.mp4"
+    _make_synthetic_vfr_mp4(dummy_path, width=64, height=64, pts_ms_list=(0, 40))
+
+    tb_ms = Fraction(1, 1000)
+
+    class _FakeFrame:
+        def __init__(self, pts: int, tag: int = 0):
+            self.pts = pts
+            self.dts = pts
+            self.time_base = tb_ms
+            self.width = 64
+            self.height = 64
+            self.tag = tag
+
+        def to_ndarray(self, format: str = "bgr24") -> np.ndarray:
+            return np.full((64, 64, 3), self.tag, dtype=np.uint8)
+
+    class _FakeStream:
+        start_time = 0
+        time_base = tb_ms
+        average_rate = Fraction(25, 1)
+        guessed_rate = Fraction(25, 1)
+        base_rate = Fraction(25, 1)
+        duration = 2000
+        frames = 6
+        width = 64
+        height = 64
+        thread_type = "AUTO"
+
+        class _Codec:
+            width = 64
+            height = 64
+
+        codec_context = _Codec()
+
+    class _TrailingErrorContainer:
+        def __init__(self) -> None:
+            self.duration = 2_000_000
+            self._probe_done = False
+
+            class _Streams:
+                video = [_FakeStream()]
+
+            self.streams = _Streams()
+
+        def seek(self, *args, **kwargs):
+            pass
+
+        def decode(self, _stream):
+            if not self._probe_done:
+                self._probe_done = True
+                yield _FakeFrame(0, 1)
+                return
+            yield _FakeFrame(0, 10)
+            yield _FakeFrame(40, 20)
+            raise av.error.InvalidDataError(1094995529, "corrupt trailing packet")
+
+        def close(self) -> None:
+            pass
+
+    roi = RoiRect(0.0, 0.0, 1.0, 1.0)
+    monkeypatch.setattr(av, "open", lambda *_a, **_kw: _TrailingErrorContainer())
+    with VideoReader(dummy_path) as reader:
+        slices = list(reader.iter_roi_frames(roi))
+        assert [sl.pts_ms for sl in slices] == [0, 40]
+        assert [int(sl.bgr_roi[0, 0, 0]) for sl in slices] == [10, 20]
+
+        full_frames = list(reader.iter_full_frames_from_ms(0))
+        assert [pts for _, pts, _ in full_frames] == [0, 40]
+        assert [int(bgr[0, 0, 0]) for _, _, bgr in full_frames] == [10, 20]
+
+    class _PtsResetContainer:
+        def __init__(self) -> None:
+            self.duration = 2_000_000
+            self._probe_done = False
+
+            class _Streams:
+                video = [_FakeStream()]
+
+            self.streams = _Streams()
+
+        def seek(self, *args, **kwargs):
+            pass
+
+        def decode(self, _stream):
+            if not self._probe_done:
+                self._probe_done = True
+                yield _FakeFrame(0, 1)
+                return
+            for pts in (0, 40, 80, 120, 0, 40, 120):
+                yield _FakeFrame(pts, 5)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(av, "open", lambda *_a, **_kw: _PtsResetContainer())
+    with VideoReader(dummy_path) as reader:
+        stream = _FakeStream()
+        assert reader._frame_pts_ms(_FakeFrame(0), stream, 101, 4000) == 4040
+        assert reader._frame_pts_ms(_FakeFrame(100), stream, 2, 100) == 101
+        assert reader._frame_pts_ms(_FakeFrame(95), stream, 2, 100) == 101
+
+        roi_slices = list(reader.iter_roi_frames(roi))
+        assert [sl.pts_ms for sl in roi_slices] == [0, 40, 80, 120, 160, 200, 280]
+
+        full_slices = list(reader.iter_full_frames_from_ms(0))
+        assert [pts for _, pts, _ in full_slices] == [0, 40, 80, 120, 160, 200, 280]

@@ -247,3 +247,38 @@ def test_preset_store_save_rejects_blank_name_and_non_finite_roi(tmp_path: Path)
 
     assert not store.presets_path.exists()
     assert store.list_names() == []
+
+
+def test_preset_store_does_not_silently_wipe_corrupt_json_on_save(tmp_path: Path, monkeypatch):
+    import pytest
+
+    store = PresetStore(config_dir=tmp_path)
+    backup_path = store.presets_path.with_name(f"{store.presets_path.name}.corrupt")
+
+    for corrupt_bytes in (b'{"broken": ', b"\xff\xfe\xfd", b"[1, 2, 3]"):
+        if backup_path.exists():
+            backup_path.unlink()
+        store.presets_path.write_bytes(corrupt_bytes)
+        preset = RoiPreset(name="recovered", roi=RoiRect(0.1, 0.8, 0.8, 0.12))
+        store.save(preset)
+        assert backup_path.exists()
+        assert backup_path.read_bytes() == corrupt_bytes
+        assert store.load("recovered") == preset
+
+    valid_bytes = store.presets_path.read_bytes()
+    real_read_bytes = Path.read_bytes
+
+    def fail_read(self: Path) -> bytes:
+        if self == store.presets_path:
+            raise OSError("transient lock")
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", fail_read)
+    with pytest.raises(OSError, match="transient lock"):
+        store.save(RoiPreset(name="should_fail", roi=RoiRect(0.2, 0.7, 0.6, 0.2)))
+    with pytest.raises(OSError, match="transient lock"):
+        store.delete("recovered")
+
+    monkeypatch.setattr(Path, "read_bytes", real_read_bytes)
+    assert store.presets_path.read_bytes() == valid_bytes
+    assert store.load("recovered") is not None

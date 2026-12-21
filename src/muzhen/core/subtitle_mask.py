@@ -122,7 +122,22 @@ def _has_directional_outline(
     if touches_right and not touches_left:
         return ((top_dark >= 2 and bottom_dark >= 2) or left_dark >= 2), has_bilateral_side
 
-    active_sides = int(top_dark > 0) + int(bottom_dark > 0) + int(left_dark > 0) + int(right_dark > 0)
+    ys, xs = np.nonzero(ring_dark)
+    if ys.size < 2:
+        return False, has_bilateral_side
+    ny = (ys.astype(np.float32) + 0.5) / float(max(1, rh)) - 0.5
+    nx = (xs.astype(np.float32) + 0.5) / float(max(1, rw)) - 0.5
+    vert = np.abs(ny) >= np.abs(nx)
+    side_top = int(np.count_nonzero(vert & (ny < 0.0)))
+    side_bottom = int(np.count_nonzero(vert & (ny >= 0.0)))
+    side_left = int(np.count_nonzero((~vert) & (nx < 0.0)))
+    side_right = int(np.count_nonzero((~vert) & (nx >= 0.0)))
+    active_sides = (
+        int(side_top >= 2)
+        + int(side_bottom >= 2)
+        + int(side_left >= 2)
+        + int(side_right >= 2)
+    )
     return (active_sides >= 2), has_bilateral_side
 
 
@@ -317,10 +332,10 @@ def build_temporal_stable_mask(
     k_size = 2 * dil_px + 1
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_size, k_size))
 
-    freq_cnt = np.zeros((roi_h, roi_w), dtype=np.uint8)
+    freq_cnt = np.zeros((roi_h, roi_w), dtype=np.uint16)
     for m in masks:
         dil = cv2.dilate((m > 0).astype(np.uint8), kernel)
-        freq_cnt += (dil > 0).astype(np.uint8)
+        freq_cnt += dil > 0
     freq = freq_cnt.astype(np.float32) * (1.0 / float(k_count))
 
     if k_count >= 4 and len(frames_bgr) == k_count:

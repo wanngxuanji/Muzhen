@@ -41,6 +41,7 @@ _CJK_ADJACENT_SPACE_RE = re.compile(
 )
 
 _ALLOWED_ASCII_PUNCT = r",.!?%:'\"()/;\-\[\]~&+=°℃￥$×÷♪♫★☆–•"
+_CONFUSABLE_ASCII_CHARS = frozenset("+-/|_Il")
 _DISALLOWED_TEXT_CHAR_RE = re.compile(
     rf"[^0-9a-zA-Z\uff10-\uff19\uff21-\uff3a\uff41-\uff5a{_ALLOWED_ASCII_PUNCT}\n {_CJK_CHARS}{re.escape(_CJK_FULLWIDTH_PUNCT)}]"
 )
@@ -108,6 +109,50 @@ def text_similarity(a: str, b: str) -> float:
 
 def _find_suspicious_chars(text: str) -> list[str]:
     return list(dict.fromkeys(_DISALLOWED_TEXT_CHAR_RE.findall(text)))
+
+
+def _is_ascii_alnum(ch: str) -> bool:
+    return bool(ch) and ch.isascii() and ch.isalnum()
+
+
+def _is_protected_plus(text: str, idx: int) -> bool:
+    left = idx - 1
+    while left >= 0 and text[left] == "+":
+        left -= 1
+    right = idx + 1
+    while right < len(text) and text[right] == "+":
+        right += 1
+    return (left >= 0 and _is_ascii_alnum(text[left])) or (
+        right < len(text) and _is_ascii_alnum(text[right])
+    )
+
+
+def _find_confusable_ascii_in_cjk(text: str) -> list[str]:
+    """Detect confusable ASCII characters directly adjacent to Hanzi outside valid tokens."""
+    found: list[str] = []
+    n = len(text)
+    for idx, ch in enumerate(text):
+        if ch not in _CONFUSABLE_ASCII_CHARS:
+            continue
+        prev_ch = text[idx - 1] if idx > 0 else ""
+        next_ch = text[idx + 1] if idx + 1 < n else ""
+        adj_hanzi = bool(
+            (prev_ch and _HANZI_CHAR_RE.match(prev_ch))
+            or (next_ch and _HANZI_CHAR_RE.match(next_ch))
+        )
+        if not adj_hanzi:
+            continue
+        if ch in ("I", "l"):
+            if _is_ascii_alnum(prev_ch) or _is_ascii_alnum(next_ch):
+                continue
+        elif ch == "+":
+            if _is_protected_plus(text, idx):
+                continue
+        elif ch in ("-", "/"):
+            if _is_ascii_alnum(prev_ch) or _is_ascii_alnum(next_ch):
+                continue
+        found.append(ch)
+    return list(dict.fromkeys(found))
 
 
 def _has_suspicious_noise(text: str) -> bool:
@@ -248,6 +293,11 @@ def _build_flag_info(cue: _MergedCue, config: ExtractConfig) -> tuple[bool, str]
     if bad_chars:
         sample = " ".join(bad_chars[:4])
         reasons.append(f"Suspicious chars: {sample}")
+    bad_set = set(bad_chars)
+    confusable = [ch for ch in _find_confusable_ascii_in_cjk(cue.text) if ch not in bad_set]
+    if confusable:
+        sample = " ".join(confusable[:4])
+        reasons.append(f"Confusable ASCII: {sample}")
     return (bool(reasons), "; ".join(reasons))
 
 
@@ -294,6 +344,8 @@ def postprocess_segments(
     if not kept:
         return []
 
+    kept.sort(key=lambda cue: (cue.start_ms, cue.end_ms))
+
     merged = _merge_adjacent_cues(kept, config)
 
     if duration_ms is not None and duration_ms > 0:
@@ -328,7 +380,11 @@ def postprocess_segments(
                 break
         if cue.end_ms > cue.start_ms:
             non_overlapping.append(cue)
-    merged = non_overlapping
+    merged = [
+        cue
+        for cue in non_overlapping
+        if cue.end_ms > cue.start_ms and (cue.end_ms - cue.start_ms) >= config.min_duration_ms
+    ]
 
     events: list[SubtitleEvent] = []
     for idx, cue in enumerate(merged, start=1):

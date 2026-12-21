@@ -44,47 +44,61 @@ class PresetStore:
         self.config_dir = Path(config_dir) if config_dir is not None else _default_config_dir()
         self.presets_path = self.config_dir / "presets.json"
 
-    def _read_all(self) -> dict[str, dict]:
-        if not self.presets_path.exists():
-            return {}
-        try:
-            raw = self.presets_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            logger.warning("Failed to read presets file %s: %s", self.presets_path, exc)
-            return {}
-        if not raw.strip():
-            return {}
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            logger.warning("Corrupt presets JSON in %s: %s", self.presets_path, exc)
-            return {}
-        if not isinstance(data, dict):
-            logger.warning("Invalid presets payload in %s: expected JSON object", self.presets_path)
-            return {}
-        return data
-
-    def _write_all(self, data: dict[str, dict]) -> None:
+    def _write_bytes_atomic(self, target_path: Path, payload: bytes) -> None:
         self.config_dir.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(data, ensure_ascii=False, indent=2)
         fd, tmp_name = tempfile.mkstemp(
             dir=self.config_dir,
-            prefix=f".{self.presets_path.name}.",
+            prefix=f".{target_path.name}.",
             suffix=".tmp",
         )
         tmp_path = Path(tmp_name)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            with os.fdopen(fd, "wb") as fh:
                 fh.write(payload)
                 fh.flush()
                 os.fsync(fh.fileno())
-            os.replace(tmp_path, self.presets_path)
+            os.replace(tmp_path, target_path)
         except BaseException:
             try:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
             raise
+
+    def _read_all_with_state(self, *, strict_oserror: bool = False) -> tuple[dict[str, dict], bytes | None]:
+        if not self.presets_path.exists():
+            return {}, None
+        try:
+            raw_bytes = self.presets_path.read_bytes()
+        except OSError as exc:
+            logger.warning("Failed to read presets file %s: %s", self.presets_path, exc)
+            if strict_oserror:
+                raise
+            return {}, None
+        try:
+            raw = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            logger.warning("Failed to decode presets file %s: %s", self.presets_path, exc)
+            return {}, raw_bytes
+        if not raw.strip():
+            return {}, None
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            logger.warning("Corrupt presets JSON in %s: %s", self.presets_path, exc)
+            return {}, raw_bytes
+        if not isinstance(data, dict):
+            logger.warning("Invalid presets payload in %s: expected JSON object", self.presets_path)
+            return {}, raw_bytes
+        return data, None
+
+    def _read_all(self) -> dict[str, dict]:
+        data, _ = self._read_all_with_state(strict_oserror=False)
+        return data
+
+    def _write_all(self, data: dict[str, dict]) -> None:
+        payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+        self._write_bytes_atomic(self.presets_path, payload)
 
     def list_names(self) -> list[str]:
         """Return saved preset names."""
@@ -151,13 +165,16 @@ class PresetStore:
         if conf is None or not (0.0 <= conf <= 1.0):
             raise ValueError("Preset conf_threshold must be a finite float in [0.0, 1.0]")
 
-        data = self._read_all()
+        data, corrupt_bytes = self._read_all_with_state(strict_oserror=True)
+        if corrupt_bytes is not None:
+            backup_path = self.presets_path.with_name(f"{self.presets_path.name}.corrupt")
+            self._write_bytes_atomic(backup_path, corrupt_bytes)
         data[preset.name] = asdict(preset)
         self._write_all(data)
 
     def delete(self, name: str) -> bool:
         """Delete a preset by name; returns True if it existed."""
-        data = self._read_all()
+        data, _ = self._read_all_with_state(strict_oserror=True)
         if name not in data:
             return False
         del data[name]

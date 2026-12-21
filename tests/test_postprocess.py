@@ -409,3 +409,75 @@ def test_pick_merged_winner_uses_stripped_length_for_containment():
     assert events_rev[0].thumbnail_png == b"full"
     assert events_rev[0].confidence == pytest.approx(0.95)
 
+
+def test_flags_confusable_ascii_glued_to_hanzi_without_false_positives():
+    cfg = ExtractConfig(conf_threshold=0.85)
+    must_flag_confusable = [
+        ("然后长按这个+字键", "+"),
+        ("+字键", "+"),
+        ("l个人", "l"),
+        ("I个人", "I"),
+        ("你好/世界", "/"),
+        ("你好-世界", "-"),
+    ]
+    for idx, (text, char) in enumerate(must_flag_confusable):
+        events = postprocess_segments([OcrSegment(idx * 1000, idx * 1000 + 500, text, 0.98, b"p")], cfg)
+        assert len(events) == 1
+        assert events[0].flagged is True, text
+        assert "Confusable ASCII:" in events[0].flag_reason, (text, events[0].flag_reason)
+        assert char in events[0].flag_reason, (text, events[0].flag_reason)
+
+    must_flag_no_dup = [
+        ("|你好", "|"),
+        ("你好|世界", "|"),
+        ("你好_世界", "_"),
+    ]
+    for idx, (text, char) in enumerate(must_flag_no_dup):
+        events = postprocess_segments([OcrSegment(idx * 1000, idx * 1000 + 500, text, 0.98, b"p")], cfg)
+        assert len(events) == 1
+        assert events[0].flagged is True, text
+        assert f"Suspicious chars: {char}" in events[0].flag_reason, (text, events[0].flag_reason)
+        assert "Confusable ASCII:" not in events[0].flag_reason, (text, events[0].flag_reason)
+
+    must_not_flag = [
+        "100%",
+        "2026-12-21",
+        "第1集",
+        "50/50",
+        "A-B",
+        "C++",
+        "C++语言",
+        "Wi-Fi",
+        "AI助手",
+        "Level 2",
+        "第1-2集",
+        "99+条",
+    ]
+    for idx, text in enumerate(must_not_flag):
+        events = postprocess_segments([OcrSegment(idx * 1000, idx * 1000 + 500, text, 0.98, b"p")], cfg)
+        assert len(events) == 1
+        assert events[0].flagged is False, (text, events[0].flag_reason)
+        assert events[0].flag_reason == "", (text, events[0].flag_reason)
+
+
+def test_postprocess_sorts_out_of_order_segments_and_drops_overlap_slivers():
+    cfg = ExtractConfig(
+        min_duration_ms=120,
+        merge_gap_ms=160,
+        merge_similarity=0.85,
+        conf_threshold=0.85,
+    )
+    segs = [
+        OcrSegment(2000, 2600, "第三句台词", 0.95, b"c3"),
+        OcrSegment(1050, 1600, "第二句覆盖台词", 0.96, b"c2"),
+        OcrSegment(1000, 1500, "会被截成碎片", 0.94, b"sliver"),
+        OcrSegment(200, 800, "第一句台词", 0.95, b"c1"),
+    ]
+    events = postprocess_segments(segs, cfg)
+    assert [(e.index, e.start_ms, e.end_ms, e.text) for e in events] == [
+        (1, 200, 800, "第一句台词"),
+        (2, 1050, 1600, "第二句覆盖台词"),
+        (3, 2000, 2600, "第三句台词"),
+    ]
+    assert all((e.end_ms - e.start_ms) >= cfg.min_duration_ms for e in events)
+

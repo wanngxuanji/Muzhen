@@ -156,11 +156,15 @@ class VideoReader:
         anchor_pts_ms = seek_raw_ms if did_seek else self._start_pts_ms
         anchor_decoded_index = 0
         has_real_pts = False
+        pts_offset_ms = 0
         frame_index = 0
         decoded_index = 0
         prev_pts_ms: int | None = None
         try:
             for frame in container.decode(stream):
+                pts_offset_ms = self._next_pts_offset_ms(
+                    frame, stream, prev_pts_ms, has_real_pts, pts_offset_ms
+                )
                 pts_ms = self._frame_pts_ms(
                     frame,
                     stream,
@@ -169,6 +173,7 @@ class VideoReader:
                     anchor_pts_ms=anchor_pts_ms,
                     anchor_index=anchor_decoded_index,
                     has_real_pts=has_real_pts,
+                    pts_offset_ms=pts_offset_ms,
                 )
                 if frame.pts is not None:
                     anchor_pts_ms = pts_ms
@@ -192,7 +197,7 @@ class VideoReader:
                     rel_ms=rel_ms,
                 )
                 frame_index += 1
-        except av.error.EOFError:
+        except av.error.FFmpegError:
             return
 
     def read_frame_at_ms(self, target_ms: int) -> tuple[int, int, np.ndarray]:
@@ -333,10 +338,14 @@ class VideoReader:
         anchor_pts_ms = seek_raw_ms if did_seek else self._start_pts_ms
         anchor_decoded_index = 0
         has_real_pts = False
+        pts_offset_ms = 0
         decoded_index = 0
         prev_pts_ms: int | None = None
         try:
             for frame in container.decode(stream):
+                pts_offset_ms = self._next_pts_offset_ms(
+                    frame, stream, prev_pts_ms, has_real_pts, pts_offset_ms
+                )
                 pts_ms = self._frame_pts_ms(
                     frame,
                     stream,
@@ -345,6 +354,7 @@ class VideoReader:
                     anchor_pts_ms=anchor_pts_ms,
                     anchor_index=anchor_decoded_index,
                     has_real_pts=has_real_pts,
+                    pts_offset_ms=pts_offset_ms,
                 )
                 if frame.pts is not None:
                     anchor_pts_ms = pts_ms
@@ -360,7 +370,7 @@ class VideoReader:
                 est_idx = int(round(Fraction(rel_ms) * self._fps_frac / 1000))
                 full_bgr = frame.to_ndarray(format="bgr24")
                 yield (est_idx, pts_ms, full_bgr)
-        except av.error.EOFError:
+        except av.error.FFmpegError:
             return
 
     def _ensure_open(self) -> tuple[av.container.InputContainer, av.video.stream.VideoStream]:
@@ -605,6 +615,22 @@ class VideoReader:
                     except av.error.FFmpegError:
                         pass
 
+    def _next_pts_offset_ms(
+        self,
+        frame: av.VideoFrame,
+        stream: av.video.stream.VideoStream,
+        prev_pts_ms: int | None,
+        has_real_pts: bool,
+        pts_offset_ms: int,
+    ) -> int:
+        if frame.pts is None or not has_real_pts or prev_pts_ms is None:
+            return pts_offset_ms
+        step_ms = max(1, int(round(Fraction(1000) / self._fps_frac)))
+        raw_pts_ms = self._ticks_to_ms(frame.pts, frame.time_base or stream.time_base)
+        if prev_pts_ms - (raw_pts_ms + pts_offset_ms) > step_ms * 2:
+            return (prev_pts_ms + step_ms) - raw_pts_ms
+        return pts_offset_ms
+
     def _frame_pts_ms(
         self,
         frame: av.VideoFrame,
@@ -615,11 +641,18 @@ class VideoReader:
         anchor_pts_ms: int | None = None,
         anchor_index: int = 0,
         has_real_pts: bool = True,
+        pts_offset_ms: int = 0,
     ) -> int:
         if frame.pts is not None:
-            pts_ms = self._ticks_to_ms(frame.pts, frame.time_base or stream.time_base)
+            pts_ms = (
+                self._ticks_to_ms(frame.pts, frame.time_base or stream.time_base)
+                + pts_offset_ms
+            )
             if has_real_pts and prev_pts_ms is not None and pts_ms <= prev_pts_ms:
-                pts_ms = prev_pts_ms + 1
+                step_ms = max(1, int(round(Fraction(1000) / self._fps_frac)))
+                if prev_pts_ms - pts_ms > step_ms * 2:
+                    return prev_pts_ms + step_ms
+                return prev_pts_ms + 1
             return pts_ms
 
         base_pts = self._start_pts_ms if anchor_pts_ms is None else anchor_pts_ms

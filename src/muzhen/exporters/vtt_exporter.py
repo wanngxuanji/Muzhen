@@ -39,6 +39,8 @@ def export_vtt(events: Iterable[SubtitleEvent], output_path: Path | str) -> Path
         safe_text = (
             event.text.replace("\r\n", "\n")
             .replace("\r", "\n")
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
             .replace("-->", "--&gt;")
         )
         blocks.append(f"{format_vtt_time(start_ms)} --> {format_vtt_time(end_ms)}\n{safe_text}")

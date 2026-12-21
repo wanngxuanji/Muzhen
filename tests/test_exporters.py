@@ -850,3 +850,17 @@ def test_export_txt_writes_clean_one_line_per_cue_script(tmp_path: Path):
     assert list(out_path.parent.glob("*.tmp")) == []
 
 
+def test_export_vtt_escapes_ampersand_less_than_and_arrow(tmp_path: Path):
+    out_path = tmp_path / "escaped.vtt"
+    export_vtt([_event(1, 1000, 2500, "a < b & c --> d")], out_path)
+    content = out_path.read_text(encoding="utf-8")
+    assert content == (
+        "WEBVTT\n"
+        "\n"
+        "00:00:01.000 --> 00:00:02.500\n"
+        "a &lt; b &amp; c --&gt; d\n"
+    )
+    assert "&amp;lt;" not in content
+    assert "--&amp;gt;" not in content
+
+
