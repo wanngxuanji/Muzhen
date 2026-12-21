@@ -4303,3 +4303,261 @@ def test_enable_discord_rpc_false_does_not_start_rpc_client(
     qtbot.addWidget(window2)
     assert window2._discord_rpc.is_running is False
     window2.close()
+
+
+def test_bidirectional_playback_highlight_selects_active_cue_without_re_seeking_or_pausing(
+    qtbot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from muzhen.ui.main_window import MainWindow
+
+    ep = tmp_path / "bidir_sync.mp4"
+    _make_synthetic_subtitle_mp4(ep, width=640, height=360, fps=25, duration_sec=2.0)
+
+    window = MainWindow(
+        preset_store=PresetStore(config_dir=tmp_path / "cfg"),
+        auto_check_updates=False,
+        enable_discord_rpc=False,
+        language="en",
+    )
+    qtbot.addWidget(window)
+    window.show()
+    window.load_video(ep)
+
+    thumb = _make_png_bytes((50, 120, 200))
+    window.review_table.set_events(
+        [
+            SubtitleEvent(1, 100, 500, "第一句", 0.96, False, thumb),
+            SubtitleEvent(2, 600, 1100, "第二句", 0.95, False, thumb),
+            SubtitleEvent(3, 1200, 1700, "第三句", 0.94, False, thumb),
+        ]
+    )
+
+    monkeypatch.setattr(window._audio_player, "start", lambda _p, _ms: False)
+    monkeypatch.setattr(window._audio_player, "playback_pts_ms", lambda: None)
+
+    seek_calls: list[int] = []
+    orig_seek = window.seek_to_ms
+    monkeypatch.setattr(
+        window,
+        "seek_to_ms",
+        lambda target_ms: (seek_calls.append(target_ms), orig_seek(target_ms))[1],
+    )
+
+    window.start_playback()
+    assert window._is_playing is True
+
+    seen_indices: list[int] = []
+    for _ in range(45):
+        if not window._is_playing:
+            break
+        window._on_playback_tick()
+        rel = window._current_rel_ms()
+        sel = window.review_table.selected_event()
+        if sel is not None and (not seen_indices or seen_indices[-1] != sel.index):
+            if sel.start_ms <= rel < sel.end_ms:
+                seen_indices.append(sel.index)
+        if seen_indices == [1, 2, 3]:
+            break
+
+    assert seen_indices == [1, 2, 3]
+    assert window._is_playing is True
+    assert seek_calls == []
+    window.stop_playback()
+    window.close()
+
+
+def test_keyboard_arrow_navigation_debounces_row_seek_while_click_seeks_immediately(
+    qtbot,
+) -> None:
+    from muzhen.ui.review_table import ReviewTable
+
+    table = ReviewTable()
+    qtbot.addWidget(table)
+    table.resize(900, 420)
+    table.show()
+
+    thumb = _make_png_bytes((80, 160, 240))
+    table.set_events(
+        [
+            SubtitleEvent(1, 100, 400, "第一行", 0.96, False, thumb),
+            SubtitleEvent(2, 600, 900, "第二行", 0.95, False, thumb),
+            SubtitleEvent(3, 1200, 1500, "第三行", 0.94, False, thumb),
+            SubtitleEvent(4, 1800, 2100, "第四行", 0.93, False, thumb),
+        ]
+    )
+
+    emitted: list[int] = []
+    table.row_seek_requested.connect(emitted.append)
+
+    table.table.selectRow(0)
+    emitted.clear()
+    table.table.setFocus()
+
+    qtbot.keyClick(table.table, Qt.Key.Key_Down)
+    qtbot.keyClick(table.table, Qt.Key.Key_Down)
+    qtbot.keyClick(table.table, Qt.Key.Key_Down)
+    assert emitted == []
+
+    qtbot.waitUntil(lambda: len(emitted) == 1, timeout=1000)
+    qtbot.wait(80)
+    assert emitted == [1800]
+
+    emitted.clear()
+    row1_item = table.table.item(1, 4)
+    assert row1_item is not None
+    click_pos = table.table.visualItemRect(row1_item).center()
+    qtbot.mouseClick(table.table.viewport(), Qt.MouseButton.LeftButton, pos=click_pos)
+    assert emitted == [600]
+
+
+def test_main_window_persists_and_restores_model_formats_output_and_mute_via_app_settings(
+    qtbot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import muzhen.core.settings as settings_mod
+    from muzhen.core.settings import AppSettingsStore
+    from muzhen.ui.main_window import MainWindow
+
+    cfg_dir = tmp_path / "cfg"
+    store = AppSettingsStore(path=cfg_dir / "settings.json")
+    custom_out_dir = tmp_path / "custom_subs"
+
+    window = MainWindow(
+        preset_store=PresetStore(config_dir=cfg_dir),
+        settings_store=store,
+        auto_check_updates=False,
+        enable_discord_rpc=False,
+        language="en",
+    )
+    qtbot.addWidget(window)
+    window.show()
+
+    fast_idx = window.ocr_model_combo.findData("fast")
+    assert fast_idx >= 0
+    window.ocr_model_combo.setCurrentIndex(fast_idx)
+    window.spin_conf.setValue(0.90)
+
+    window.chk_ass.setChecked(True)
+    window.chk_srt.setChecked(False)
+    window.chk_vtt.setChecked(True)
+    window.chk_txt.setChecked(False)
+
+    window.btn_out_custom.click()
+    window.custom_dir_edit.setText(str(custom_out_dir))
+    window.custom_dir_edit.editingFinished.emit()
+
+    window.toggle_mute()
+    assert window.btn_mute.isChecked() is True
+    window.btn_toggle_settings.click()
+    assert window.btn_toggle_settings.isChecked() is False
+
+    write_calls: list[Path] = []
+    real_write_text_atomic = settings_mod.write_text_atomic
+
+    def tracked_write(path: Path, text: str) -> None:
+        write_calls.append(path)
+        real_write_text_atomic(path, text)
+
+    monkeypatch.setattr(settings_mod, "write_text_atomic", tracked_write)
+    window.btn_rpc_off.click()
+    assert len(write_calls) == 1
+
+    monkeypatch.setattr(settings_mod, "write_text_atomic", real_write_text_atomic)
+    window.close()
+
+    restored = MainWindow(
+        preset_store=PresetStore(config_dir=cfg_dir),
+        settings_store=store,
+        auto_check_updates=False,
+        enable_discord_rpc=False,
+        language="en",
+    )
+    qtbot.addWidget(restored)
+    restored.show()
+
+    assert restored.ocr_model_combo.currentData() == "fast"
+    assert restored.spin_conf.value() == pytest.approx(0.90)
+    assert restored.chk_ass.isChecked() is True
+    assert restored.chk_srt.isChecked() is False
+    assert restored.chk_vtt.isChecked() is True
+    assert restored.chk_txt.isChecked() is False
+    assert restored.btn_out_custom.isChecked() is True
+    assert restored.custom_dir_edit.text() == str(custom_out_dir)
+    assert restored.btn_mute.isChecked() is True
+    assert restored._audio_player.is_muted() is True
+    assert restored.btn_toggle_settings.isChecked() is False
+    assert restored.settings_panel.isVisible() is False
+    assert restored.btn_rpc_off.isChecked() is True
+    restored.close()
+
+
+def test_seek_clears_stale_test_result_label_and_retranslate_updates_flag_reasons(
+    qtbot, tmp_path: Path
+) -> None:
+    from muzhen.ui.i18n import localize_flag_reason, tr
+    from muzhen.ui.main_window import MainWindow
+
+    ep = tmp_path / "retranslate_test_result.mp4"
+    _make_synthetic_subtitle_mp4(
+        ep,
+        width=640,
+        height=360,
+        fps=25,
+        duration_sec=1.2,
+        cues=((100, 1000, "测试字幕"),),
+    )
+
+    fake_ocr = OcrEngine(
+        ocr_callable=lambda _img: (
+            [[[[0, 0], [80, 0], [80, 24], [0, 24]], "测试字幕", 0.94]],
+            [0.01],
+        )
+    )
+    window = MainWindow(
+        preset_store=PresetStore(config_dir=tmp_path / "cfg"),
+        pipeline=ExtractionPipeline(ocr_engine=fake_ocr),
+        auto_check_updates=False,
+        enable_discord_rpc=False,
+        language="en",
+    )
+    qtbot.addWidget(window)
+    window.show()
+    window.load_video(ep)
+
+    raw_reason = "Low confidence (0.72); Suspicious chars: §"
+    window.review_table.set_events(
+        [
+            SubtitleEvent(
+                index=1,
+                start_ms=100,
+                end_ms=900,
+                text="测试字幕§",
+                confidence=0.72,
+                flagged=True,
+                thumbnail_png=_make_png_bytes((200, 100, 50)),
+                flag_reason=raw_reason,
+            )
+        ]
+    )
+
+    assert window.test_current_frame() is True
+    qtbot.waitUntil(lambda: not window._is_frame_testing(), timeout=5000)
+
+    for lang_code in ("en", "vi", "zh"):
+        window.set_language(lang_code, persist=False)
+        expected_test = tr(
+            lang_code, "status_frame_test_ocr", text="测试字幕", conf=0.94
+        )
+        assert window.test_result_label.text() == expected_test
+        assert window.test_result_label.toolTip() == expected_test
+        assert window.status_label.toolTip() == window.status_label.text()
+
+        expected_flag = localize_flag_reason(lang_code, raw_reason)
+        assert window.review_table.lbl_flag_reason.text() == expected_flag
+        row_item = window.review_table.table.item(0, 4)
+        assert row_item is not None
+        assert row_item.toolTip() == expected_flag
+
+    window.seek_to_ms(window._start_pts_ms + 400)
+    assert window.test_result_label.text() == ""
+    assert window.test_result_label.toolTip() == ""
+    window.close()

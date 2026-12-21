@@ -39,13 +39,9 @@ from PySide6.QtWidgets import (
 )
 
 from muzhen.core.models import SubtitleEvent
-from muzhen.core.postprocess import (
-    _find_confusable_ascii_in_cjk,
-    _find_suspicious_chars,
-    text_similarity,
-)
+from muzhen.core.postprocess import format_flag_reason, text_similarity
 from muzhen.exporters.srt_exporter import format_srt_time
-from muzhen.ui.i18n import tr
+from muzhen.ui.i18n import localize_flag_reason, tr
 from muzhen.ui.icons import make_icon
 
 _COL_STT = 0
@@ -60,8 +56,10 @@ _SHIFT_NUDGE_MS = 100
 _MAX_UNDO_DEPTH = 50
 _MERGE_DEDUP_SIMILARITY = 0.80
 _NUDGE_COALESCE_WINDOW_SEC = 0.5
+_ROW_SEEK_DEBOUNCE_MS = 50
 
 _TIME_RE = re.compile(r"^\s*(\d+):([0-5]\d):([0-5]\d)(?:[.,](\d{1,3}))?\s*$")
+_LOW_CONF_FLAG_RE = re.compile(r"^Low confidence(?:\s*\((.+)\))?$", re.IGNORECASE)
 
 
 def parse_subtitle_time(value: str) -> int | None:
@@ -98,21 +96,19 @@ def _reevaluate_flag_after_bulk_replace(ev: SubtitleEvent) -> None:
     """Preserve Low confidence flags while re-evaluating character flags after bulk replace."""
     if not ev.flagged:
         return
-    retained = [
-        part.strip()
-        for part in ev.flag_reason.split(";")
-        if part.strip() and part.strip().lower().startswith("low confidence")
-    ]
-    suspicious = _find_suspicious_chars(ev.text)
-    if suspicious:
-        retained.append(f"Suspicious chars: {' '.join(suspicious[:4])}")
-    bad_set = set(suspicious)
-    confusable = [ch for ch in _find_confusable_ascii_in_cjk(ev.text) if ch not in bad_set]
-    if confusable:
-        retained.append(f"Confusable ASCII: {' '.join(confusable[:4])}")
-    if retained:
+    low_conf_detail: str | None = None
+    for raw_part in ev.flag_reason.split(";"):
+        part = raw_part.strip()
+        if not part:
+            continue
+        match = _LOW_CONF_FLAG_RE.match(part)
+        if match is not None:
+            low_conf_detail = (match.group(1) or "").strip()
+            break
+    reason = format_flag_reason(low_conf_detail=low_conf_detail, text=ev.text)
+    if reason:
         ev.flagged = True
-        ev.flag_reason = "; ".join(retained)
+        ev.flag_reason = reason
     else:
         ev.flagged = False
         ev.flag_reason = ""
@@ -198,7 +194,13 @@ class ReviewTable(QWidget):
         self._suppress_row_seek: bool = False
         self._last_selected_master_idx: int | None = None
         self._in_mouse_press: bool = False
+        self._in_keyboard_nav: bool = False
         self._selection_changed_just_seeked: bool = False
+        self._pending_row_seek_ms: int | None = None
+        self._row_seek_debounce_timer = QTimer(self)
+        self._row_seek_debounce_timer.setSingleShot(True)
+        self._row_seek_debounce_timer.setInterval(_ROW_SEEK_DEBOUNCE_MS)
+        self._row_seek_debounce_timer.timeout.connect(self._flush_debounced_row_seek)
         self._raw_pixmap: QPixmap | None = None
         self._frame_step_ms: int = _DEFAULT_FRAME_STEP_MS
         self._frame_pts_ms: tuple[int, ...] = ()
@@ -698,6 +700,7 @@ class ReviewTable(QWidget):
     def set_events(self, events: list[SubtitleEvent]) -> None:
         """Replace in-memory subtitle events (cloned), reset undo/redo stacks, and refresh."""
         self.commit_or_close_active_editor()
+        self.cancel_pending_row_seek()
         self._events = [dc_replace(ev) for ev in events]
         self._undo_stack.clear()
         self._redo_stack.clear()
@@ -736,6 +739,7 @@ class ReviewTable(QWidget):
     def clear(self) -> None:
         """Clear all events, undo/redo stacks, table rows, inspector state, and thumbnail."""
         self.commit_or_close_active_editor()
+        self.cancel_pending_row_seek()
         self._events = []
         self._undo_stack.clear()
         self._redo_stack.clear()
@@ -1494,7 +1498,10 @@ class ReviewTable(QWidget):
             stt_item.setText(f"{ev.index} !" if ev.flagged else str(ev.index))
 
         tooltip = (
-            (ev.flag_reason.strip() or tr(self._lang, "flag_needs_review"))
+            (
+                localize_flag_reason(self._lang, ev.flag_reason)
+                or tr(self._lang, "flag_needs_review")
+            )
             if ev.flagged
             else ""
         )
@@ -1526,6 +1533,7 @@ class ReviewTable(QWidget):
         self._update_action_buttons_state()
 
     def _rebuild_rows(self, preferred_row: int = 0) -> None:
+        self.cancel_pending_row_seek()
         visible_pairs = [
             (master_idx, ev)
             for master_idx, ev in enumerate(self._events)
@@ -1597,6 +1605,49 @@ class ReviewTable(QWidget):
             self._update_inspector_for_row(-1)
         self._update_action_buttons_state()
 
+    def cancel_pending_row_seek(self) -> None:
+        """Cancel any queued debounced keyboard row-seek timer."""
+        if self._row_seek_debounce_timer.isActive():
+            self._row_seek_debounce_timer.stop()
+        self._pending_row_seek_ms = None
+
+    def _clear_keyboard_nav_flag(self) -> None:
+        self._in_keyboard_nav = False
+
+    def _flush_debounced_row_seek(self) -> None:
+        target_ms = self._pending_row_seek_ms
+        self._pending_row_seek_ms = None
+        if target_ms is not None and not self._populating and not self._suppress_row_seek:
+            self.row_seek_requested.emit(target_ms)
+
+    def highlight_row_for_pts_ms(self, rel_ms: int) -> bool:
+        """Select and scroll to the visible cue containing ``rel_ms`` without seeking."""
+        if self.table.state() == QAbstractItemView.State.EditingState:
+            return False
+        target: tuple[int, int] | None = None
+        for row_idx, master_idx in self._visible_row_master_pairs():
+            ev = self._events[master_idx]
+            if ev.start_ms <= rel_ms < ev.end_ms:
+                target = (row_idx, master_idx)
+                break
+        if target is None:
+            return False
+        row_idx, master_idx = target
+        pairs = self._selected_visible_and_master_pairs()
+        if len(pairs) == 1 and pairs[0][0] == row_idx:
+            return True
+        self.cancel_pending_row_seek()
+        self._suppress_row_seek = True
+        try:
+            self._last_selected_master_idx = master_idx
+            self.table.selectRow(row_idx)
+            item = self.table.item(row_idx, _COL_TEXT)
+            if item is not None:
+                self.table.scrollToItem(item, QAbstractItemView.ScrollHint.EnsureVisible)
+        finally:
+            self._suppress_row_seek = False
+        return True
+
     def _on_selection_changed(self) -> None:
         row = self._selected_visible_row()
         self._render_preview_for_row(row)
@@ -1611,9 +1662,17 @@ class ReviewTable(QWidget):
             master_idx = pairs[0][1]
             if master_idx != self._last_selected_master_idx:
                 self._last_selected_master_idx = master_idx
-                self._selection_changed_just_seeked = self._in_mouse_press
-                self.row_seek_requested.emit(self._events[master_idx].start_ms)
+                start_ms = self._events[master_idx].start_ms
+                if self._in_keyboard_nav and not self._in_mouse_press:
+                    self._selection_changed_just_seeked = False
+                    self._pending_row_seek_ms = start_ms
+                    self._row_seek_debounce_timer.start(_ROW_SEEK_DEBOUNCE_MS)
+                else:
+                    self.cancel_pending_row_seek()
+                    self._selection_changed_just_seeked = self._in_mouse_press
+                    self.row_seek_requested.emit(start_ms)
         else:
+            self.cancel_pending_row_seek()
             self._last_selected_master_idx = None
 
     def _clear_mouse_press_flags(self) -> None:
@@ -1621,6 +1680,7 @@ class ReviewTable(QWidget):
         self._selection_changed_just_seeked = False
 
     def _on_item_clicked(self, _item: QTableWidgetItem) -> None:
+        self.cancel_pending_row_seek()
         if self._selection_changed_just_seeked:
             self._selection_changed_just_seeked = False
             self._in_mouse_press = False
@@ -1682,7 +1742,9 @@ class ReviewTable(QWidget):
         self._set_meta_warning(is_short or is_overlap)
 
         if ev.flagged:
-            reason = ev.flag_reason.strip() or tr(self._lang, "flag_needs_review")
+            reason = localize_flag_reason(self._lang, ev.flag_reason) or tr(
+                self._lang, "flag_needs_review"
+            )
             self.lbl_flag_reason.setText(reason)
             self.lbl_flag_reason.setToolTip(reason)
             self.flag_banner.setVisible(True)
@@ -1855,6 +1917,14 @@ class ReviewTable(QWidget):
                 self.transport_key_forwarded.emit(event)
                 if event.isAccepted():
                     return True
+            if event.key() in (
+                Qt.Key.Key_Up,
+                Qt.Key.Key_Down,
+                Qt.Key.Key_PageUp,
+                Qt.Key.Key_PageDown,
+            ):
+                self._in_keyboard_nav = True
+                QTimer.singleShot(0, self, self._clear_keyboard_nav_flag)
         return super().eventFilter(watched, event)
 
     def _render_preview_for_row(self, row: int) -> None:

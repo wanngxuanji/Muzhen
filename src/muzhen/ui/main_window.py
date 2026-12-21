@@ -10,7 +10,18 @@ import time
 from typing import Any
 
 import numpy as np
-from PySide6.QtCore import QEvent, QObject, QRectF, QSize, Qt, QThread, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import (
+    QByteArray,
+    QEvent,
+    QObject,
+    QRectF,
+    QSize,
+    Qt,
+    QThread,
+    QTimer,
+    QUrl,
+    Slot,
+)
 from PySide6.QtGui import (
     QCloseEvent,
     QColor,
@@ -26,13 +37,13 @@ from PySide6.QtGui import (
     QRegion,
 )
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QAbstractItemView,
     QAbstractSpinBox,
     QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
-    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
@@ -61,7 +72,6 @@ from muzhen.core.audio_player import AudioPreviewPlayer
 from muzhen.core.discord_rpc import DiscordRpcClient, PresenceState
 from muzhen.core.models import (
     ExtractConfig,
-    ExtractionCancelled,
     ExtractResult,
     FrameTestResult,
     RoiRect,
@@ -69,6 +79,7 @@ from muzhen.core.models import (
 from muzhen.core.ocr_engine import OcrEngine
 from muzhen.core.pipeline import ExtractionPipeline
 from muzhen.core.presets import PresetStore, RoiPreset
+from muzhen.core.settings import AppSettingsStore
 from muzhen.core.updater import GITHUB_REPO, UpdateInfo, UpdatePrefsStore, check_for_updates
 from muzhen.core.video_reader import VideoMetadata, VideoReader
 from muzhen.exporters import (
@@ -81,54 +92,24 @@ from muzhen.exporters import (
 )
 from muzhen.ui.i18n import LANGUAGE_CHOICES, resolve_language, tr
 from muzhen.ui.icons import make_icon
+from muzhen.ui.playback_controller import PlaybackController
 from muzhen.ui.review_table import ReviewTable, _CompactButton, _ShrinkableLabel
 from muzhen.ui.roi_canvas import RoiCanvas, extract_dropped_video_path
+from muzhen.ui.update_dialog import UpdateDialog
+from muzhen.ui.worker_manager import (
+    FrameTestWorker,
+    WorkerManager,
+    _CLOSE_RETIRING_WAIT_MS,
+    _DETACHED_THREADS,
+    _DETACHED_WORKERS,
+    _UPDATE_RETIRING_WAIT_MS,
+    _ExtractionWorker,
+    _UpdateCheckWorker,
+    _detach_running_thread,
+    _finalize_detached_thread,
+)
 
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
-_CLOSE_RETIRING_WAIT_MS = 1500
-_UPDATE_RETIRING_WAIT_MS = 300
-_DETACHED_THREADS: set[QThread] = set()
-_DETACHED_WORKERS: dict[QThread, QObject | None] = {}
-
-
-def _finalize_detached_thread(thread: QThread) -> None:
-    if thread not in _DETACHED_THREADS:
-        return
-    try:
-        running = thread.isRunning()
-    except RuntimeError:
-        _DETACHED_THREADS.discard(thread)
-        _DETACHED_WORKERS.pop(thread, None)
-        return
-    if running:
-        thread.wait(200)
-        if thread.isRunning():
-            QTimer.singleShot(50, lambda t=thread: _finalize_detached_thread(t))
-            return
-    _DETACHED_THREADS.discard(thread)
-    worker = _DETACHED_WORKERS.pop(thread, None)
-    if worker is not None:
-        try:
-            worker.deleteLater()
-        except RuntimeError:
-            pass
-    try:
-        thread.deleteLater()
-    except RuntimeError:
-        pass
-
-
-def _detach_running_thread(thread: QThread, worker: QObject | None) -> None:
-    thread.setParent(None)
-    _DETACHED_THREADS.add(thread)
-    if worker is not None:
-        _DETACHED_WORKERS[thread] = worker
-    thread.finished.connect(
-        lambda t=thread: _finalize_detached_thread(t),
-        Qt.ConnectionType.QueuedConnection,
-    )
-    if not thread.isRunning():
-        _finalize_detached_thread(thread)
 
 
 def _make_divider() -> QFrame:
@@ -320,207 +301,6 @@ class TrimRangeSlider(QSlider):
         painter.end()
 
 
-class _ExtractionWorker(QObject):
-    """Runs single-episode ExtractionPipeline inside a dedicated QThread."""
-
-    progress = Signal(str, int, int)
-    finished = Signal(object)
-    cancelled = Signal()
-    failed = Signal(str)
-
-    def __init__(
-        self,
-        pipeline: ExtractionPipeline,
-        video_path: Path,
-        roi: RoiRect,
-        config: ExtractConfig,
-        cancel_event: threading.Event,
-    ) -> None:
-        super().__init__()
-        self._pipeline = pipeline
-        self._video_path = video_path
-        self._roi = roi
-        self._config = config
-        self._cancel_event = cancel_event
-
-    @Slot()
-    def run(self) -> None:
-        try:
-            result = self._pipeline.run(
-                self._video_path,
-                self._roi,
-                self._config,
-                progress_cb=lambda stage, cur, tot: self.progress.emit(stage, cur, tot),
-                cancel_check=self._cancel_event.is_set,
-            )
-        except ExtractionCancelled:
-            self.cancelled.emit()
-        except Exception as exc:
-            self.failed.emit(str(exc))
-        else:
-            self.finished.emit(result)
-
-
-class FrameTestWorker(QObject):
-    """Runs single-frame stroke-mask + OCR preview inside a dedicated QThread."""
-
-    finished = Signal(object)
-    failed = Signal(str)
-
-    def __init__(
-        self,
-        pipeline: ExtractionPipeline,
-        frame_bgr: np.ndarray,
-        frame_index: int,
-        pts_ms: int,
-        roi: RoiRect,
-        config: ExtractConfig,
-    ) -> None:
-        super().__init__()
-        self._pipeline = pipeline
-        self._frame_bgr = frame_bgr
-        self._frame_index = frame_index
-        self._pts_ms = pts_ms
-        self._roi = roi
-        self._config = config
-
-    @Slot()
-    def run(self) -> None:
-        try:
-            result = self._pipeline.test_frame_bgr(
-                self._frame_bgr,
-                self._frame_index,
-                self._pts_ms,
-                self._roi,
-                self._config,
-            )
-        except Exception as exc:
-            self.failed.emit(str(exc))
-        else:
-            self.finished.emit(result)
-
-
-class UpdateDialog(QDialog):
-    """Premiere-styled dialog presenting an available GitHub release and changelog."""
-
-    def __init__(
-        self,
-        info: UpdateInfo,
-        lang: str = "en",
-        parent: QWidget | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self.info = info
-        self.lang = lang
-        self.action: str = "later"
-
-        self.setWindowTitle(tr(lang, "update_dialog_title"))
-        self.setModal(True)
-        self.setMinimumWidth(460)
-        self.resize(500, 380)
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(16, 16, 16, 14)
-        root.setSpacing(10)
-
-        header = QLabel(tr(lang, "update_dialog_header"))
-        header.setObjectName("updateHeaderTitle")
-        root.addWidget(header)
-
-        meta_row = QHBoxLayout()
-        meta_row.setContentsMargins(0, 0, 0, 0)
-        meta_row.setSpacing(8)
-        self.version_pill = QLabel(f"v{info.current_version}  →  v{info.latest_version}")
-        self.version_pill.setObjectName("updateVersionPill")
-        meta_row.addWidget(self.version_pill)
-
-        self.published_label: QLabel | None = None
-        if info.published_at:
-            published_date = info.published_at[:10] if len(info.published_at) >= 10 else info.published_at
-            self.published_label = QLabel(tr(lang, "update_dialog_published", date=published_date))
-            self.published_label.setObjectName("updatePublishedLabel")
-            meta_row.addWidget(self.published_label)
-        meta_row.addStretch(1)
-        root.addLayout(meta_row)
-
-        root.addWidget(_make_section_label(tr(lang, "update_dialog_release_notes")))
-
-        self.changelog_edit = QPlainTextEdit()
-        self.changelog_edit.setObjectName("updateChangelog")
-        self.changelog_edit.setReadOnly(True)
-        self.changelog_edit.setMinimumHeight(180)
-        self.changelog_edit.setPlainText(
-            info.changelog or tr(lang, "update_dialog_fallback_notes")
-        )
-        root.addWidget(self.changelog_edit, 1)
-
-        btn_row = QHBoxLayout()
-        btn_row.setContentsMargins(0, 4, 0, 0)
-        btn_row.setSpacing(8)
-
-        self.btn_skip_version = QPushButton(tr(lang, "btn_skip_version"))
-        self.btn_skip_version.setProperty("variant", "tool")
-        self.btn_skip_version.setCursor(Qt.CursorShape.PointingHandCursor)
-
-        self.btn_later = QPushButton(tr(lang, "btn_later"))
-        self.btn_later.setProperty("variant", "tool")
-        self.btn_later.setCursor(Qt.CursorShape.PointingHandCursor)
-
-        self.btn_update_now = QPushButton(tr(lang, "btn_update_now"))
-        self.btn_update_now.setProperty("variant", "primary")
-        self.btn_update_now.setDefault(True)
-        self.btn_update_now.setCursor(Qt.CursorShape.PointingHandCursor)
-
-        btn_row.addWidget(self.btn_skip_version)
-        btn_row.addStretch(1)
-        btn_row.addWidget(self.btn_later)
-        btn_row.addWidget(self.btn_update_now)
-        root.addLayout(btn_row)
-
-        self.btn_update_now.clicked.connect(self._on_update_now)
-        self.btn_skip_version.clicked.connect(self._on_skip_version)
-        self.btn_later.clicked.connect(self._on_later)
-
-    def _on_update_now(self) -> None:
-        self.action = "update"
-        self.accept()
-
-    def _on_skip_version(self) -> None:
-        self.action = "skip"
-        self.reject()
-
-    def _on_later(self) -> None:
-        self.action = "later"
-        self.reject()
-
-
-class _UpdateCheckWorker(QObject):
-    """Runs GitHub Releases update lookup off the Qt UI thread."""
-
-    finished = Signal(object, bool)
-    failed = Signal(str, bool)
-
-    def __init__(
-        self,
-        check_fn: Callable[[str], UpdateInfo | None],
-        current_version: str,
-        manual: bool,
-    ) -> None:
-        super().__init__()
-        self._check_fn = check_fn
-        self._current_version = current_version
-        self._manual = manual
-
-    @Slot()
-    def run(self) -> None:
-        try:
-            info = self._check_fn(self._current_version)
-        except Exception as exc:
-            self.failed.emit(str(exc), self._manual)
-        else:
-            self.finished.emit(info, self._manual)
-
-
 class MainWindow(QMainWindow):
     """Main desktop window coordinating ROI selection, extraction, review, and export."""
 
@@ -539,6 +319,7 @@ class MainWindow(QMainWindow):
         discord_rpc: DiscordRpcClient | None = None,
         delete_preset_confirm_fn: Callable[[str], bool] | None = None,
         enable_discord_rpc: bool = True,
+        settings_store: AppSettingsStore | None = None,
     ) -> None:
         super().__init__(parent)
         self._enable_discord_rpc: bool = bool(enable_discord_rpc)
@@ -547,8 +328,14 @@ class MainWindow(QMainWindow):
         self._overwrite_confirm_fn = overwrite_confirm_fn
         self._unsaved_confirm_fn = unsaved_confirm_fn
         self._delete_preset_confirm_fn = delete_preset_confirm_fn
-        self._update_prefs = (
-            update_prefs_store if update_prefs_store is not None else UpdatePrefsStore()
+        if settings_store is not None:
+            self._settings_store: AppSettingsStore = settings_store
+        elif update_prefs_store is not None:
+            self._settings_store = update_prefs_store
+        else:
+            self._settings_store = AppSettingsStore()
+        self._update_prefs: AppSettingsStore = (
+            update_prefs_store if update_prefs_store is not None else self._settings_store
         )
         self._update_check_fn: Callable[[str], UpdateInfo | None] = (
             update_check_fn if update_check_fn is not None else check_for_updates
@@ -565,6 +352,7 @@ class MainWindow(QMainWindow):
             normalized_pref = "auto"
         self._language_pref: str = normalized_pref
         self._lang: str = resolve_language(self._language_pref)
+        self._backdrop_mode: str = "mica"
         self._status_key: str | None = "status_ready"
         self._status_kwargs: dict[str, Any] = {}
         self._gpu_available: bool = "directml" in OcrEngine.available_providers()
@@ -583,34 +371,20 @@ class MainWindow(QMainWindow):
         self._has_unexported_edits: bool = False
         self._has_unexported_extraction: bool = False
         self._last_export_dir: Path | None = None
-        self._is_playing: bool = False
         self._at_eof: bool = False
         self._last_advance_error: bool = False
         self._play_iter: Iterator[tuple[int, int, np.ndarray]] | None = None
-        self._pending_play_frame: tuple[int, int, np.ndarray] | None = None
         self._audio_player = AudioPreviewPlayer(self)
-        self._play_timer = QTimer(self)
-        self._play_timer.timeout.connect(self._on_playback_tick)
+        self._playback = PlaybackController(self._audio_player, self)
+        self._worker_manager = WorkerManager(self)
 
-        self._worker_thread: QThread | None = None
-        self._worker: _ExtractionWorker | None = None
-        self._cancel_event: threading.Event | None = None
-        self._frame_test_thread: QThread | None = None
-        self._frame_test_worker: FrameTestWorker | None = None
-        self._frame_test_bgr: np.ndarray | None = None
         self._last_frame_test_result: FrameTestResult | None = None
-        self._update_thread: QThread | None = None
-        self._update_worker: _UpdateCheckWorker | None = None
         self._available_update: UpdateInfo | None = None
         self._update_startup_timer = QTimer(self)
         self._update_startup_timer.setSingleShot(True)
         self._update_startup_timer.timeout.connect(
             lambda: self.check_for_updates_async(manual=False)
         )
-        self._retiring_threads: list[QThread] = []
-        self._retiring_workers: dict[QThread, QObject | None] = {}
-        self._retiring_update_threads: list[QThread] = []
-        self._retiring_update_workers: dict[QThread, QObject | None] = {}
         self._saved_settings_width: int = 268
         self._workbench_panels: tuple[QFrame, ...] = ()
         self._panel_titles: dict[QFrame, QLabel] = {}
@@ -652,6 +426,7 @@ class MainWindow(QMainWindow):
         self.resize(target_w, target_h)
 
         self._build_ui()
+        self._apply_saved_settings()
         self._connect_signals()
         self._install_focus_tracking()
         self._sync_language_combo()
@@ -670,6 +445,167 @@ class MainWindow(QMainWindow):
     def current_result(self) -> ExtractResult | None:
         """Return the active in-memory extraction result, if any."""
         return self._extract_result
+
+    @property
+    def _is_playing(self) -> bool:
+        return self._playback.is_playing
+
+    @property
+    def _worker_thread(self) -> QThread | None:
+        return self._worker_manager.worker_thread
+
+    @_worker_thread.setter
+    def _worker_thread(self, value: QThread | None) -> None:
+        self._worker_manager.worker_thread = value
+
+    @property
+    def _worker(self) -> _ExtractionWorker | None:
+        return self._worker_manager.worker
+
+    @_worker.setter
+    def _worker(self, value: _ExtractionWorker | None) -> None:
+        self._worker_manager.worker = value
+
+    @property
+    def _cancel_event(self) -> threading.Event | None:
+        return self._worker_manager.cancel_event
+
+    @_cancel_event.setter
+    def _cancel_event(self, value: threading.Event | None) -> None:
+        self._worker_manager.cancel_event = value
+
+    @property
+    def _frame_test_thread(self) -> QThread | None:
+        return self._worker_manager.frame_test_thread
+
+    @_frame_test_thread.setter
+    def _frame_test_thread(self, value: QThread | None) -> None:
+        self._worker_manager.frame_test_thread = value
+
+    @property
+    def _frame_test_worker(self) -> FrameTestWorker | None:
+        return self._worker_manager.frame_test_worker
+
+    @_frame_test_worker.setter
+    def _frame_test_worker(self, value: FrameTestWorker | None) -> None:
+        self._worker_manager.frame_test_worker = value
+
+    @property
+    def _frame_test_bgr(self) -> np.ndarray | None:
+        return self._worker_manager.frame_test_bgr
+
+    @_frame_test_bgr.setter
+    def _frame_test_bgr(self, value: np.ndarray | None) -> None:
+        self._worker_manager.frame_test_bgr = value
+
+    @property
+    def _update_thread(self) -> QThread | None:
+        return self._worker_manager.update_thread
+
+    @_update_thread.setter
+    def _update_thread(self, value: QThread | None) -> None:
+        self._worker_manager.update_thread = value
+
+    @property
+    def _update_worker(self) -> _UpdateCheckWorker | None:
+        return self._worker_manager.update_worker
+
+    @_update_worker.setter
+    def _update_worker(self, value: _UpdateCheckWorker | None) -> None:
+        self._worker_manager.update_worker = value
+
+    @property
+    def _retiring_threads(self) -> list[QThread]:
+        return self._worker_manager.retiring_threads
+
+    @_retiring_threads.setter
+    def _retiring_threads(self, value: list[QThread]) -> None:
+        self._worker_manager.retiring_threads = value
+
+    @property
+    def _retiring_workers(self) -> dict[QThread, QObject | None]:
+        return self._worker_manager.retiring_workers
+
+    @_retiring_workers.setter
+    def _retiring_workers(self, value: dict[QThread, QObject | None]) -> None:
+        self._worker_manager.retiring_workers = value
+
+    @property
+    def _retiring_update_threads(self) -> list[QThread]:
+        return self._worker_manager.retiring_update_threads
+
+    @_retiring_update_threads.setter
+    def _retiring_update_threads(self, value: list[QThread]) -> None:
+        self._worker_manager.retiring_update_threads = value
+
+    @property
+    def _retiring_update_workers(self) -> dict[QThread, QObject | None]:
+        return self._worker_manager.retiring_update_workers
+
+    @_retiring_update_workers.setter
+    def _retiring_update_workers(self, value: dict[QThread, QObject | None]) -> None:
+        self._worker_manager.retiring_update_workers = value
+
+    def _apply_saved_settings(self) -> None:
+        saved = self._settings_store.load()
+        self._backdrop_mode = saved.backdrop_mode
+
+        if saved.render_provider == "cpu":
+            self.btn_render_cpu.setChecked(True)
+        elif saved.render_provider == "directml" and self._gpu_available:
+            self.btn_render_gpu.setChecked(True)
+
+        model_idx = self.ocr_model_combo.findData(saved.ocr_model)
+        if model_idx >= 0:
+            self.ocr_model_combo.setCurrentIndex(model_idx)
+
+        self.spin_conf.setValue(float(saved.conf_threshold))
+
+        fmts = set(saved.export_formats)
+        self.chk_ass.setChecked("ass" in fmts)
+        self.chk_srt.setChecked("srt" in fmts)
+        self.chk_vtt.setChecked("vtt" in fmts)
+        self.chk_txt.setChecked("txt" in fmts)
+
+        self.custom_dir_edit.setText(saved.custom_output_dir)
+        if saved.output_mode == "custom":
+            self.btn_out_custom.setChecked(True)
+            self.custom_dir_row_widget.setVisible(True)
+        else:
+            self.btn_out_same.setChecked(True)
+            self.custom_dir_row_widget.setVisible(False)
+
+        self.btn_mute.setChecked(bool(saved.muted))
+        self._audio_player.set_muted(bool(saved.muted))
+
+        if saved.window_geometry_b64:
+            try:
+                raw_geom = QByteArray.fromBase64(saved.window_geometry_b64.encode("ascii"))
+            except UnicodeEncodeError:
+                raw_geom = QByteArray()
+            if not raw_geom.isEmpty():
+                self.restoreGeometry(raw_geom)
+
+        if len(saved.splitter_sizes) == 3 and all(s > 0 for s in saved.splitter_sizes):
+            self._saved_settings_width = max(244, min(380, int(saved.splitter_sizes[0])))
+            self.workbench_splitter.setSizes([int(s) for s in saved.splitter_sizes])
+
+        if not saved.settings_visible:
+            self.btn_toggle_settings.setChecked(False)
+            self.settings_panel.setVisible(False)
+            if self._active_panel is self.settings_panel:
+                self._set_active_panel(self.monitor_panel)
+        else:
+            self.btn_toggle_settings.setChecked(True)
+            self.settings_panel.setVisible(True)
+
+    def _save_settings(self, **changes: Any) -> None:
+        if not changes:
+            return
+        try:
+            self._settings_store.update(**changes)
+        except OSError:
+            pass
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -1296,9 +1232,12 @@ class MainWindow(QMainWindow):
         self.btn_clear_trim.clicked.connect(self.clear_trim)
 
         for chip in self._format_chips:
-            chip.toggled.connect(lambda _: self._update_controls_state())
-        self.btn_out_same.toggled.connect(lambda _: self._update_controls_state())
-        self.btn_out_custom.toggled.connect(lambda _: self._update_controls_state())
+            chip.toggled.connect(self._on_format_chip_toggled)
+        self._render_button_group.buttonToggled.connect(self._on_render_provider_toggled)
+        self.ocr_model_combo.currentIndexChanged.connect(self._on_ocr_model_changed)
+        self.spin_conf.valueChanged.connect(self._on_conf_threshold_changed)
+        self._out_dir_group.buttonToggled.connect(self._on_output_mode_toggled)
+        self.custom_dir_edit.editingFinished.connect(self._on_custom_output_dir_edited)
         self.btn_browse_out_dir.clicked.connect(self._browse_output_dir)
 
         self.btn_test_frame.clicked.connect(self.test_current_frame)
@@ -1306,6 +1245,23 @@ class MainWindow(QMainWindow):
         self.btn_stop.clicked.connect(self.stop_extraction)
         self.btn_export.clicked.connect(self.export_subtitles)
         self.btn_open_out_dir.clicked.connect(self.open_output_folder)
+
+        self._playback.frame_ready.connect(self._on_playback_frame_ready)
+        self._playback.playback_state_changed.connect(self._on_playback_state_changed)
+        self._playback.playback_error.connect(self._on_playback_error)
+        self._playback.eof_reached.connect(self._on_playback_eof)
+
+        self._worker_manager.extraction_progress.connect(self._on_worker_progress)
+        self._worker_manager.extraction_finished.connect(self._on_worker_finished)
+        self._worker_manager.extraction_cancelled.connect(self._on_worker_cancelled)
+        self._worker_manager.extraction_failed.connect(self._on_worker_failed)
+        self._worker_manager.frame_test_finished.connect(self._on_frame_test_finished)
+        self._worker_manager.frame_test_failed.connect(self._on_frame_test_failed)
+        self._worker_manager.update_check_finished.connect(self._on_update_check_finished)
+        self._worker_manager.update_check_failed.connect(self._on_update_check_failed)
+        self._worker_manager.cleaning_started.connect(self._on_worker_cleaning_started)
+        self._worker_manager.cleaning_finished.connect(self._on_worker_cleaning_finished)
+        self._worker_manager.state_changed.connect(self._update_controls_state)
 
         self.review_table.jump_requested.connect(self._on_review_jump_requested)
         self.review_table.row_seek_requested.connect(self._on_review_jump_requested)
@@ -1356,10 +1312,55 @@ class MainWindow(QMainWindow):
         self._sync_language_combo()
         self._retranslate_ui()
 
+    def _on_render_provider_toggled(
+        self, _button: QAbstractButton, checked: bool
+    ) -> None:
+        if checked:
+            self._save_settings(render_provider=self.selected_provider())
+
+    def _on_ocr_model_changed(self, _index: int) -> None:
+        model = self.ocr_model_combo.currentData()
+        if isinstance(model, str):
+            self._save_settings(ocr_model=model)
+
+    def _on_conf_threshold_changed(self, value: float) -> None:
+        self._save_settings(conf_threshold=float(value))
+
+    def _on_format_chip_toggled(self, _checked: bool) -> None:
+        self._update_controls_state()
+        selected = self._selected_export_formats()
+        if selected:
+            self._save_settings(
+                export_formats=tuple(fmt.lstrip(".") for fmt in selected)
+            )
+
+    def _on_output_mode_toggled(
+        self, _button: QAbstractButton, checked: bool
+    ) -> None:
+        if not checked:
+            return
+        self._update_controls_state()
+        self._save_settings(
+            output_mode="custom" if self.btn_out_custom.isChecked() else "same",
+            custom_output_dir=self.custom_dir_edit.text().strip(),
+        )
+
+    def _on_custom_output_dir_edited(self) -> None:
+        self._save_settings(
+            output_mode="custom" if self.btn_out_custom.isChecked() else "same",
+            custom_output_dir=self.custom_dir_edit.text().strip(),
+        )
+
     def _set_status(self, key: str, **kwargs: Any) -> None:
         self._status_key = key
         self._status_kwargs = dict(kwargs)
-        self.status_label.setText(tr(self._lang, key, **kwargs))
+        rendered = tr(self._lang, key, **kwargs)
+        self.status_label.setText(rendered)
+        self.status_label.setToolTip(rendered)
+
+    def _set_test_result_text(self, text: str) -> None:
+        self.test_result_label.setText(text)
+        self.test_result_label.setToolTip(text)
 
     def _format_elided_filename(self, name: str) -> str:
         return self.video_name_label.fontMetrics().elidedText(
@@ -1379,12 +1380,20 @@ class MainWindow(QMainWindow):
         self._rpc_show_github = show_github
         self.rpc_privacy_widget.setVisible(enabled)
 
-        try:
-            self._update_prefs.set_discord_rpc_enabled(enabled)
-            self._update_prefs.set_discord_rpc_hide_filename(hide_filename)
-            self._update_prefs.set_discord_rpc_show_github_button(show_github)
-        except OSError:
-            pass
+        self._save_settings(
+            discord_rpc_enabled=enabled,
+            discord_rpc_hide_filename=hide_filename,
+            discord_rpc_show_github_button=show_github,
+        )
+        if self._update_prefs is not self._settings_store:
+            try:
+                self._update_prefs.update(
+                    discord_rpc_enabled=enabled,
+                    discord_rpc_hide_filename=hide_filename,
+                    discord_rpc_show_github_button=show_github,
+                )
+            except OSError:
+                pass
 
         self._discord_rpc.configure(
             enabled=enabled,
@@ -1528,7 +1537,22 @@ class MainWindow(QMainWindow):
         self._update_export_button()
 
         if self._status_key is not None:
-            self.status_label.setText(tr(lang, self._status_key, **self._status_kwargs))
+            rendered_status = tr(lang, self._status_key, **self._status_kwargs)
+            self.status_label.setText(rendered_status)
+            self.status_label.setToolTip(rendered_status)
+
+        if self._last_frame_test_result is not None:
+            if self._last_frame_test_result.text:
+                self._set_test_result_text(
+                    tr(
+                        lang,
+                        "status_frame_test_ocr",
+                        text=self._last_frame_test_result.text,
+                        conf=self._last_frame_test_result.confidence,
+                    )
+                )
+            else:
+                self._set_test_result_text(tr(lang, "status_frame_test_no_text"))
 
         self.roi_canvas.set_language(lang)
         self.review_table.set_language(lang)
@@ -1633,6 +1657,7 @@ class MainWindow(QMainWindow):
             self.settings_panel.setVisible(False)
             if self._active_panel is self.settings_panel:
                 self._set_active_panel(self.monitor_panel)
+            self._save_settings(settings_visible=False)
             return
 
         self.settings_panel.setVisible(True)
@@ -1644,22 +1669,19 @@ class MainWindow(QMainWindow):
             mid = int(rem * 12 / 23)
             right = max(0, rem - mid)
             self.workbench_splitter.setSizes([left, mid, right])
+        self._save_settings(settings_visible=True)
 
     def _is_extracting(self) -> bool:
-        return self._worker_thread is not None
+        return self._worker_manager.is_extracting()
 
     def _is_frame_testing(self) -> bool:
-        return self._frame_test_thread is not None
+        return self._worker_manager.is_frame_testing()
 
     def _has_retiring_threads(self) -> bool:
-        return bool(self._retiring_threads)
+        return self._worker_manager.has_retiring_threads()
 
     def _is_running(self) -> bool:
-        return (
-            self._is_extracting()
-            or self._is_frame_testing()
-            or self._has_retiring_threads()
-        )
+        return self._worker_manager.is_running()
 
     def _update_roi_label(self, roi: RoiRect) -> None:
         if self._video_meta is not None:
@@ -2128,9 +2150,10 @@ class MainWindow(QMainWindow):
         self._has_unexported_edits = False
         self._has_unexported_extraction = False
         self._last_export_dir = None
+        self._last_frame_test_result = None
         self.review_table.set_frame_pts_ms(None)
         self.review_table.clear()
-        self.test_result_label.setText("")
+        self._set_test_result_text("")
 
     def load_video(self, video_path: Path | str) -> None:
         """Load a single video episode, clearing any previous episode's memory state."""
@@ -2232,8 +2255,14 @@ class MainWindow(QMainWindow):
             self, tr(self._lang, "dlg_select_out_dir"), start_dir
         )
         if chosen:
-            self.btn_out_custom.setChecked(True)
+            self._out_dir_group.blockSignals(True)
+            try:
+                self.btn_out_custom.setChecked(True)
+            finally:
+                self._out_dir_group.blockSignals(False)
             self.custom_dir_edit.setText(chosen)
+            self._update_controls_state()
+            self._save_settings(output_mode="custom", custom_output_dir=chosen.strip())
 
     def _ensure_preview_reader(self) -> VideoReader | None:
         if self._video_path is None or self._is_extracting():
@@ -2257,7 +2286,12 @@ class MainWindow(QMainWindow):
         )
 
     def _display_preview_frame(
-        self, frame_idx: int, pts_ms: int, full_bgr: np.ndarray
+        self,
+        frame_idx: int,
+        pts_ms: int,
+        full_bgr: np.ndarray,
+        *,
+        from_playback: bool = False,
     ) -> None:
         self._current_frame_index = frame_idx
         self._current_frame_ms = pts_ms
@@ -2270,6 +2304,8 @@ class MainWindow(QMainWindow):
         finally:
             self.frame_slider.blockSignals(False)
         self._update_time_label()
+        if from_playback:
+            self.review_table.highlight_row_for_pts_ms(self._current_rel_ms())
 
     def _update_play_button_icon(self) -> None:
         if self._is_playing:
@@ -2290,6 +2326,7 @@ class MainWindow(QMainWindow):
     def _on_mute_toggled(self, checked: bool) -> None:
         self._audio_player.set_muted(checked)
         self._update_mute_button_icon()
+        self._save_settings(muted=bool(checked))
 
     def toggle_mute(self) -> None:
         """Toggle preview audio mute on/off."""
@@ -2297,7 +2334,7 @@ class MainWindow(QMainWindow):
 
     def start_playback(self) -> None:
         """Start sequential preview playback on the video canvas with synchronized audio."""
-        if self._video_meta is None or self._is_running():
+        if self._video_meta is None or self._video_path is None or self._is_running():
             return
         if self._is_playing:
             return
@@ -2318,35 +2355,20 @@ class MainWindow(QMainWindow):
             reader = self._ensure_preview_reader()
             if reader is None:
                 return
-            self._play_iter = reader.iter_full_frames_from_ms(start_raw)
         except Exception as exc:
             self.stop_playback()
             self._play_iter = None
             self._set_status("status_playback_error", error=exc)
             return
 
-        if wrapped:
+        self._play_iter = None
+        started = self._playback.start(self._video_path, start_raw, fps)
+        if started and wrapped:
             self._at_eof = False
-        self._pending_play_frame = None
-        audio_started = False
-        if self._video_path is not None:
-            audio_started = self._audio_player.start(self._video_path, start_raw)
-        self._is_playing = True
-        self._update_play_button_icon()
-        interval_ms = 15 if audio_started else max(16, int(round(1000.0 / fps)))
-        self._play_timer.start(interval_ms)
 
     def stop_playback(self) -> None:
         """Pause sequential preview playback and stop audio output."""
-        if self._play_timer.isActive():
-            self._play_timer.stop()
-        self._audio_player.stop()
-        if self._pending_play_frame is not None:
-            self._pending_play_frame = None
-            self._play_iter = None
-        if self._is_playing:
-            self._is_playing = False
-            self._update_play_button_icon()
+        self._playback.stop()
 
     def toggle_playback(self) -> None:
         """Toggle video preview playback on/off."""
@@ -2354,6 +2376,26 @@ class MainWindow(QMainWindow):
             self.stop_playback()
         else:
             self.start_playback()
+
+    @Slot(int, int, object)
+    def _on_playback_frame_ready(
+        self, frame_idx: int, pts_ms: int, full_bgr: np.ndarray
+    ) -> None:
+        self._at_eof = False
+        self._display_preview_frame(frame_idx, pts_ms, full_bgr, from_playback=True)
+
+    @Slot(bool)
+    def _on_playback_state_changed(self, _playing: bool) -> None:
+        self._update_play_button_icon()
+
+    @Slot(str)
+    def _on_playback_error(self, message: str) -> None:
+        self._last_advance_error = True
+        self._set_status("status_playback_error", error=message)
+
+    @Slot()
+    def _on_playback_eof(self) -> None:
+        self._at_eof = True
 
     def _pull_next_sequential_frame(self) -> tuple[int, int, np.ndarray] | None:
         if self._video_meta is None or self._is_running():
@@ -2396,47 +2438,17 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _on_playback_tick(self) -> None:
-        if not self._is_playing or self._video_meta is None or self._is_running():
+        if not self._playback.is_playing or self._video_meta is None or self._is_running():
             self.stop_playback()
             return
-
-        audio_pts = self._audio_player.playback_pts_ms()
-        if audio_pts is None:
-            if not self._advance_one_sequential_frame():
-                self.stop_playback()
-            return
-
-        fps = max(1.0, float(self._video_meta.fps))
-        frame_ms = max(1, round(1000.0 / fps))
-        half_frame_ms = max(1, frame_ms // 2)
-
-        latest_due: tuple[int, int, np.ndarray] | None = None
-        for _ in range(6):
-            if self._pending_play_frame is None:
-                self._pending_play_frame = self._pull_next_sequential_frame()
-                if self._pending_play_frame is None:
-                    if latest_due is not None:
-                        self._at_eof = False
-                        self._display_preview_frame(*latest_due)
-                    self.stop_playback()
-                    return
-            _, pts_ms, _ = self._pending_play_frame
-            if pts_ms > audio_pts + half_frame_ms:
-                break
-            latest_due = self._pending_play_frame
-            self._pending_play_frame = None
-            if pts_ms + frame_ms >= audio_pts:
-                break
-
-        if latest_due is not None:
-            self._at_eof = False
-            self._display_preview_frame(*latest_due)
+        self._playback.tick()
 
     def seek_to_ms(self, target_ms: int) -> None:
         """Seek preview canvas to the frame nearest ``target_ms``."""
         if self._video_meta is None:
             return
         self.stop_playback()
+        self.review_table.cancel_pending_row_seek()
         self._play_iter = None
         self._at_eof = False
         min_ms = self._start_pts_ms
@@ -2452,6 +2464,8 @@ class MainWindow(QMainWindow):
             return
 
         self._display_preview_frame(frame_idx, pts_ms, full_bgr)
+        self._last_frame_test_result = None
+        self._set_test_result_text("")
 
     def _on_slider_moved(self, offset_ms: int) -> None:
         if self._video_meta is None:
@@ -2474,6 +2488,8 @@ class MainWindow(QMainWindow):
             if self._at_eof:
                 return
             if self._advance_one_sequential_frame():
+                self._last_frame_test_result = None
+                self._set_test_result_text("")
                 return
             if self._at_eof or self._last_advance_error:
                 return
@@ -2490,6 +2506,8 @@ class MainWindow(QMainWindow):
                     rel_ms = max(0, pts_ms - self._start_pts_ms)
                     frame_idx = int(round(rel_ms * fps / 1000.0))
                     self._display_preview_frame(frame_idx, pts_ms, full_bgr)
+                    self._last_frame_test_result = None
+                    self._set_test_result_text("")
                     return
             except Exception as exc:
                 self._set_status("status_step_back_error", error=exc)
@@ -2546,15 +2564,14 @@ class MainWindow(QMainWindow):
             frame_copy = full_bgr.copy()
         except Exception as exc:
             err_text = tr(self._lang, "status_frame_test_error", error=exc)
-            self.test_result_label.setText(err_text)
+            self._set_test_result_text(err_text)
             self._set_status("status_frame_test_error", error=exc)
             return False
 
-        self.test_result_label.setText(tr(self._lang, "status_testing_frame"))
+        self._set_test_result_text(tr(self._lang, "status_testing_frame"))
         self._set_status("status_testing_frame")
-
-        thread = QThread(self)
-        worker = FrameTestWorker(
+        self._last_frame_test_result = None
+        started = self._worker_manager.start_frame_test(
             pipeline=self._pipeline,
             frame_bgr=frame_copy,
             frame_index=self._current_frame_index,
@@ -2562,33 +2579,26 @@ class MainWindow(QMainWindow):
             roi=roi,
             config=config,
         )
-        worker.moveToThread(thread)
+        return started
 
-        thread.started.connect(worker.run)
-        worker.finished.connect(self._on_frame_test_finished)
-        worker.finished.connect(thread.quit)
-        worker.failed.connect(self._on_frame_test_failed)
-        worker.failed.connect(thread.quit)
-
-        self._frame_test_thread = thread
-        self._frame_test_worker = worker
-        self._frame_test_bgr = frame_copy
-        self._last_frame_test_result = None
-        thread.start()
-        self._update_controls_state()
-        return True
-
+    @Slot(object, object)
     @Slot(object)
-    def _on_frame_test_finished(self, result: FrameTestResult) -> None:
-        if self.sender() is not self._frame_test_worker:
+    def _on_frame_test_finished(
+        self, result: FrameTestResult, frame_bgr: np.ndarray | None = None
+    ) -> None:
+        if self.sender() not in (
+            self._worker_manager,
+            self._worker_manager.frame_test_worker,
+        ):
             return
-        frame_bgr = self._frame_test_bgr
+        if frame_bgr is None:
+            frame_bgr = self._frame_test_bgr
         self._cleanup_frame_test_worker()
         self._last_frame_test_result = result
         if frame_bgr is not None and self._current_frame_ms == result.pts_ms:
             self.roi_canvas.set_frame(frame_bgr, mask=result.mask)
         if result.text:
-            self.test_result_label.setText(
+            self._set_test_result_text(
                 tr(
                     self._lang,
                     "status_frame_test_ocr",
@@ -2602,16 +2612,19 @@ class MainWindow(QMainWindow):
                 conf=result.confidence,
             )
         else:
-            self.test_result_label.setText(tr(self._lang, "status_frame_test_no_text"))
+            self._set_test_result_text(tr(self._lang, "status_frame_test_no_text"))
             self._set_status("status_frame_test_no_text_status")
         self._update_controls_state()
 
     @Slot(str)
     def _on_frame_test_failed(self, message: str) -> None:
-        if self.sender() is not self._frame_test_worker:
+        if self.sender() not in (
+            self._worker_manager,
+            self._worker_manager.frame_test_worker,
+        ):
             return
         self._cleanup_frame_test_worker()
-        self.test_result_label.setText(
+        self._set_test_result_text(
             tr(self._lang, "status_frame_test_error", error=message)
         )
         self._set_status("status_frame_test_error", error=message)
@@ -2631,48 +2644,28 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(0)
         self._set_status("status_extracting")
 
-        cancel_event = threading.Event()
         config = self.build_config()
-        thread = QThread(self)
-        worker = _ExtractionWorker(
-            pipeline=self._pipeline,
-            video_path=self._video_path,
-            roi=self.roi_canvas.roi(),
-            config=config,
-            cancel_event=cancel_event,
-        )
-        worker.moveToThread(thread)
-
-        thread.started.connect(worker.run)
-        worker.progress.connect(self._on_worker_progress)
-        worker.finished.connect(self._on_worker_finished)
-        worker.finished.connect(thread.quit)
-        worker.cancelled.connect(self._on_worker_cancelled)
-        worker.cancelled.connect(thread.quit)
-        worker.failed.connect(self._on_worker_failed)
-        worker.failed.connect(thread.quit)
-
-        self._cancel_event = cancel_event
-        self._worker_thread = thread
-        self._worker = worker
         self._rpc_extract_started_at = int(time.time())
         self._rpc_extract_provider = config.provider
         self._rpc_extract_model = config.ocr_model
         self._rpc_last_stage = ""
         self._publish_discord_presence(mode="extracting", urgent=True)
-        thread.start()
-        self._update_controls_state()
+        self._worker_manager.start_extraction(
+            pipeline=self._pipeline,
+            video_path=self._video_path,
+            roi=self.roi_canvas.roi(),
+            config=config,
+        )
 
     def stop_extraction(self) -> None:
         """Request cooperative cancellation of the active worker."""
-        if self._cancel_event is not None:
-            self._cancel_event.set()
+        if self._worker_manager.cancel_extraction():
             self.btn_stop.setEnabled(False)
             self._set_status("status_stopping")
 
     @Slot(str, int, int)
     def _on_worker_progress(self, stage: str, current: int, total: int) -> None:
-        if self.sender() is not self._worker:
+        if self.sender() not in (self._worker_manager, self._worker_manager.worker):
             return
         if stage == "scan":
             pct = int(round(70.0 * current / max(1, total)))
@@ -2710,7 +2703,7 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_worker_finished(self, result: ExtractResult) -> None:
-        if self.sender() is not self._worker:
+        if self.sender() not in (self._worker_manager, self._worker_manager.worker):
             return
         self._cleanup_worker()
         self._extract_result = result
@@ -2730,7 +2723,7 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _on_worker_cancelled(self) -> None:
-        if self.sender() is not self._worker:
+        if self.sender() not in (self._worker_manager, self._worker_manager.worker):
             return
         self._cleanup_worker()
         self._clear_session_results()
@@ -2744,7 +2737,7 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _on_worker_failed(self, message: str) -> None:
-        if self.sender() is not self._worker:
+        if self.sender() not in (self._worker_manager, self._worker_manager.worker):
             return
         self._cleanup_worker()
         self._clear_session_results()
@@ -2757,123 +2750,33 @@ class MainWindow(QMainWindow):
         )
         QMessageBox.critical(self, tr(self._lang, "dlg_extract_error_title"), message)
 
-    def _stop_and_wait_worker(self) -> None:
-        if self._cancel_event is not None:
-            self._cancel_event.set()
-        self._cleanup_worker()
-        self._cleanup_frame_test_worker()
-
-    def _disconnect_worker_slots(self, worker: _ExtractionWorker) -> None:
-        for sig, slot in (
-            (worker.progress, self._on_worker_progress),
-            (worker.finished, self._on_worker_finished),
-            (worker.cancelled, self._on_worker_cancelled),
-            (worker.failed, self._on_worker_failed),
-        ):
-            try:
-                sig.disconnect(slot)
-            except (RuntimeError, TypeError):
-                pass
-
-    def _disconnect_frame_test_slots(self, worker: FrameTestWorker) -> None:
-        for sig, slot in (
-            (worker.finished, self._on_frame_test_finished),
-            (worker.failed, self._on_frame_test_failed),
-        ):
-            try:
-                sig.disconnect(slot)
-            except (RuntimeError, TypeError):
-                pass
-
-    def _retire_thread(self, thread: QThread) -> None:
-        if thread not in self._retiring_threads or thread.isRunning():
-            return
-        self._retiring_threads.remove(thread)
-        worker = self._retiring_workers.pop(thread, None)
-        if worker is not None:
-            worker.deleteLater()
-        thread.deleteLater()
-        if not self._retiring_threads and not self._is_running():
-            if (
-                self._status_key == "status_cleaning_worker"
-                or self.status_label.text() == tr(self._lang, "status_cleaning_worker")
-            ):
-                self._set_status("status_ready")
+    @Slot()
+    def _on_worker_cleaning_started(self) -> None:
+        self._set_status("status_cleaning_worker")
         self._update_controls_state()
 
-    def _finalize_retiring_thread(self, thread: QThread) -> None:
-        if thread not in self._retiring_threads:
-            return
-        if thread.isRunning():
-            thread.wait(200)
-        if thread.isRunning():
-            QTimer.singleShot(50, self, lambda t=thread: self._finalize_retiring_thread(t))
-            return
-        self._retire_thread(thread)
+    @Slot()
+    def _on_worker_cleaning_finished(self) -> None:
+        if (
+            self._status_key == "status_cleaning_worker"
+            or self.status_label.text() == tr(self._lang, "status_cleaning_worker")
+        ):
+            self._set_status("status_ready")
+
+    def _stop_and_wait_worker(self) -> None:
+        self._worker_manager.stop_and_wait_workers()
 
     @Slot()
     def _on_retiring_thread_finished(self) -> None:
         sender = self.sender()
         if isinstance(sender, QThread):
-            self._finalize_retiring_thread(sender)
+            self._worker_manager.finalize_retiring_thread(sender)
 
     def _cleanup_frame_test_worker(self) -> None:
-        thread = self._frame_test_thread
-        worker = self._frame_test_worker
-        self._frame_test_thread = None
-        self._frame_test_worker = None
-        self._frame_test_bgr = None
-
-        if worker is not None:
-            self._disconnect_frame_test_slots(worker)
-
-        if thread is not None:
-            thread.quit()
-            finished = thread.wait(5000)
-            if finished and not thread.isRunning():
-                if worker is not None:
-                    worker.deleteLater()
-                thread.deleteLater()
-            else:
-                self._retiring_threads.append(thread)
-                self._retiring_workers[thread] = worker
-                thread.finished.connect(self._on_retiring_thread_finished)
-                if thread.isFinished() and not thread.isRunning():
-                    self._retire_thread(thread)
-                else:
-                    self._set_status("status_cleaning_worker")
-                    self._update_controls_state()
-        elif worker is not None:
-            worker.deleteLater()
+        self._worker_manager.cleanup_frame_test_worker()
 
     def _cleanup_worker(self) -> None:
-        thread = self._worker_thread
-        worker = self._worker
-        self._worker_thread = None
-        self._worker = None
-        self._cancel_event = None
-
-        if worker is not None:
-            self._disconnect_worker_slots(worker)
-
-        if thread is not None:
-            thread.quit()
-            finished = thread.wait(5000)
-            if finished and not thread.isRunning():
-                if worker is not None:
-                    worker.deleteLater()
-                thread.deleteLater()
-            else:
-                self._retiring_threads.append(thread)
-                self._retiring_workers[thread] = worker
-                thread.finished.connect(self._on_retiring_thread_finished)
-                if thread.isFinished() and not thread.isRunning():
-                    self._retire_thread(thread)
-                else:
-                    self._set_status("status_cleaning_worker")
-                    self._update_controls_state()
-        elif worker is not None:
-            worker.deleteLater()
+        self._worker_manager.cleanup_worker()
 
     def _confirm_discard_unsaved_edits(self) -> bool:
         if not (self._has_unexported_edits or self._has_unexported_extraction):
@@ -2994,34 +2897,23 @@ class MainWindow(QMainWindow):
 
     def check_for_updates_async(self, *, manual: bool = False) -> bool:
         """Check GitHub Releases for a newer version on a background QThread."""
-        if self._update_thread is not None:
+        if self._worker_manager.update_thread is not None:
             return False
         if manual:
             self.btn_check_update.setEnabled(False)
             self._set_status("status_checking_updates")
-
-        thread = QThread(self)
-        worker = _UpdateCheckWorker(
+        return self._worker_manager.start_update_check(
             check_fn=self._update_check_fn,
             current_version=__version__,
             manual=manual,
         )
-        worker.moveToThread(thread)
-
-        thread.started.connect(worker.run)
-        worker.finished.connect(self._on_update_check_finished)
-        worker.finished.connect(thread.quit)
-        worker.failed.connect(self._on_update_check_failed)
-        worker.failed.connect(thread.quit)
-
-        self._update_thread = thread
-        self._update_worker = worker
-        thread.start()
-        return True
 
     @Slot(object, bool)
     def _on_update_check_finished(self, info: UpdateInfo | None, manual: bool) -> None:
-        if self.sender() is not self._update_worker:
+        if self.sender() not in (
+            self._worker_manager,
+            self._worker_manager.update_worker,
+        ):
             return
         self._cleanup_update_worker()
         self.btn_check_update.setEnabled(True)
@@ -3056,7 +2948,10 @@ class MainWindow(QMainWindow):
 
     @Slot(str, bool)
     def _on_update_check_failed(self, message: str, manual: bool) -> None:
-        if self.sender() is not self._update_worker:
+        if self.sender() not in (
+            self._worker_manager,
+            self._worker_manager.update_worker,
+        ):
             return
         self._cleanup_update_worker()
         self.btn_check_update.setEnabled(True)
@@ -3089,69 +2984,8 @@ class MainWindow(QMainWindow):
             self.btn_update_available.setVisible(False)
         return dialog.action
 
-    def _disconnect_update_slots(self, worker: _UpdateCheckWorker) -> None:
-        for sig, slot in (
-            (worker.finished, self._on_update_check_finished),
-            (worker.failed, self._on_update_check_failed),
-        ):
-            try:
-                sig.disconnect(slot)
-            except (RuntimeError, TypeError):
-                pass
-
-    def _retire_update_thread(self, thread: QThread) -> None:
-        if thread not in self._retiring_update_threads or thread.isRunning():
-            return
-        self._retiring_update_threads.remove(thread)
-        worker = self._retiring_update_workers.pop(thread, None)
-        if worker is not None:
-            worker.deleteLater()
-        thread.deleteLater()
-
-    def _finalize_retiring_update_thread(self, thread: QThread) -> None:
-        if thread not in self._retiring_update_threads:
-            return
-        if thread.isRunning():
-            thread.wait(200)
-        if thread.isRunning():
-            QTimer.singleShot(
-                50,
-                self,
-                lambda t=thread: self._finalize_retiring_update_thread(t),
-            )
-            return
-        self._retire_update_thread(thread)
-
-    @Slot()
-    def _on_retiring_update_thread_finished(self) -> None:
-        sender = self.sender()
-        if isinstance(sender, QThread):
-            self._finalize_retiring_update_thread(sender)
-
     def _cleanup_update_worker(self, *, wait_ms: int = _UPDATE_RETIRING_WAIT_MS) -> None:
-        thread = self._update_thread
-        worker = self._update_worker
-        self._update_thread = None
-        self._update_worker = None
-
-        if worker is not None:
-            self._disconnect_update_slots(worker)
-
-        if thread is not None:
-            thread.quit()
-            finished = thread.wait(wait_ms)
-            if finished and not thread.isRunning():
-                if worker is not None:
-                    worker.deleteLater()
-                thread.deleteLater()
-            else:
-                self._retiring_update_threads.append(thread)
-                self._retiring_update_workers[thread] = worker
-                thread.finished.connect(self._on_retiring_update_thread_finished)
-                if thread.isFinished() and not thread.isRunning():
-                    self._retire_update_thread(thread)
-        elif worker is not None:
-            worker.deleteLater()
+        self._worker_manager.cleanup_update_worker(wait_ms=wait_ms)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Stop background extraction, close open readers, and clear review memory."""
@@ -3159,40 +2993,27 @@ class MainWindow(QMainWindow):
         if not self._confirm_discard_unsaved_edits():
             event.ignore()
             return
+        geom_b64 = bytes(self.saveGeometry().toBase64()).decode("ascii")
+        raw_sizes = self.workbench_splitter.sizes()
+        if len(raw_sizes) == 3:
+            left = raw_sizes[0] if raw_sizes[0] > 0 else self._saved_settings_width
+            splitter_sizes = [
+                max(1, int(left)),
+                max(1, int(raw_sizes[1])),
+                max(1, int(raw_sizes[2])),
+            ]
+        else:
+            splitter_sizes = [int(s) for s in raw_sizes if s > 0]
+        self._save_settings(
+            window_geometry_b64=geom_b64,
+            splitter_sizes=splitter_sizes,
+            settings_visible=bool(self.btn_toggle_settings.isChecked()),
+        )
         self._disconnect_focus_tracking()
         self._discord_rpc.stop()
         if self._update_startup_timer.isActive():
             self._update_startup_timer.stop()
-        self._cleanup_update_worker(wait_ms=0)
-        for retiring in list(self._retiring_update_threads):
-            retiring.quit()
-            retiring.wait(_UPDATE_RETIRING_WAIT_MS)
-            if not retiring.isRunning():
-                self._retire_update_thread(retiring)
-            else:
-                try:
-                    retiring.finished.disconnect(self._on_retiring_update_thread_finished)
-                except (RuntimeError, TypeError):
-                    pass
-                if retiring in self._retiring_update_threads:
-                    self._retiring_update_threads.remove(retiring)
-                worker = self._retiring_update_workers.pop(retiring, None)
-                _detach_running_thread(retiring, worker)
-        self._stop_and_wait_worker()
-        for retiring in list(self._retiring_threads):
-            retiring.quit()
-            retiring.wait(_CLOSE_RETIRING_WAIT_MS)
-            if not retiring.isRunning():
-                self._retire_thread(retiring)
-            else:
-                try:
-                    retiring.finished.disconnect(self._on_retiring_thread_finished)
-                except (RuntimeError, TypeError):
-                    pass
-                if retiring in self._retiring_threads:
-                    self._retiring_threads.remove(retiring)
-                worker = self._retiring_workers.pop(retiring, None)
-                _detach_running_thread(retiring, worker)
+        self._worker_manager.shutdown_all()
         self._close_preview_reader()
         self._clear_session_results()
         self._current_frame_bgr = None
