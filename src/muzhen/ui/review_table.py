@@ -1637,6 +1637,7 @@ class ReviewTable(QWidget):
         if len(pairs) == 1 and pairs[0][0] == row_idx:
             return True
         self.cancel_pending_row_seek()
+        prev_suppress = self._suppress_row_seek
         self._suppress_row_seek = True
         try:
             self._last_selected_master_idx = master_idx
@@ -1645,7 +1646,7 @@ class ReviewTable(QWidget):
             if item is not None:
                 self.table.scrollToItem(item, QAbstractItemView.ScrollHint.EnsureVisible)
         finally:
-            self._suppress_row_seek = False
+            self._suppress_row_seek = prev_suppress
         return True
 
     def _on_selection_changed(self) -> None:

@@ -82,8 +82,14 @@ class PlaybackController(QObject):
         """Return True while preview playback is actively running."""
         return self._is_playing
 
+    def _video_interval_ms(self) -> int:
+        return max(16, int(round(1000.0 / max(1.0, self._fps))))
+
     def bump_generation(self) -> int:
         """Invalidate any queued or in-flight frames by advancing the generation token."""
+        if self._is_playing or self._prefetch_thread is not None:
+            self.stop()
+            return self.generation_id
         with self._cond:
             self._generation_id += 1
             gen = self._generation_id
@@ -144,8 +150,9 @@ class PlaybackController(QObject):
         audio_started = bool(self._audio_player.start(Path(video_path), int(start_raw_ms)))
         self._is_playing = True
         self.playback_state_changed.emit(True)
-        interval_ms = 15 if audio_started else max(16, int(round(1000.0 / safe_fps)))
-        self._timer.start(interval_ms)
+        interval_ms = 15 if audio_started else self._video_interval_ms()
+        if self._is_playing and self.generation_id == gen:
+            self._timer.start(interval_ms)
         return True
 
     def stop(self) -> None:
@@ -255,6 +262,9 @@ class PlaybackController(QObject):
         gen = self.generation_id
         audio_pts = self._audio_player.playback_pts_ms()
         if audio_pts is None:
+            video_interval = self._video_interval_ms()
+            if self._timer.isActive() and self._timer.interval() != video_interval:
+                self._timer.setInterval(video_interval)
             if self._pending_frame is not None:
                 p_gen, frame_idx, pts_ms, full_bgr = self._pending_frame
                 self._pending_frame = None
@@ -278,6 +288,9 @@ class PlaybackController(QObject):
                 return False
             return False
 
+        if self._timer.isActive() and self._timer.interval() != 15:
+            self._timer.setInterval(15)
+
         frame_ms = max(1, round(1000.0 / max(1.0, self._fps)))
         half_frame_ms = max(1, frame_ms // 2)
         latest_due: tuple[int, int, np.ndarray] | None = None
@@ -292,12 +305,16 @@ class PlaybackController(QObject):
                 elif status == "error":
                     if latest_due is not None and self._is_playing and self.generation_id == gen:
                         self.frame_ready.emit(*latest_due)
+                    if self.generation_id != gen:
+                        return False
                     self.stop()
                     self.playback_error.emit(str(payload))
                     return False
                 elif status == "eof":
                     if latest_due is not None and self._is_playing and self.generation_id == gen:
                         self.frame_ready.emit(*latest_due)
+                    if self.generation_id != gen:
+                        return False
                     self.stop()
                     self.eof_reached.emit()
                     return False

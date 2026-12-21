@@ -69,12 +69,13 @@ def test_playback_controller_drops_stale_frames_after_rapid_seek(qtbot) -> None:
         assert gen1_entered.wait(timeout=2.0)
         gen1_id = controller.generation_id
 
-        bumped_id = controller.bump_generation()
-        assert bumped_id > gen1_id
-
         release_timer = threading.Timer(0.05, release_gen1.set)
         release_timer.start()
         try:
+            bumped_id = controller.bump_generation()
+            assert bumped_id > gen1_id
+            assert controller.is_playing is False
+            assert controller._timer.isActive() is False
             started_2 = controller.start(Path("dummy.mp4"), 5000, 25.0)
         finally:
             release_timer.cancel()
@@ -141,5 +142,85 @@ def test_playback_controller_decodes_off_main_thread_and_stops_cleanly_at_eof(qt
         assert controller.is_playing is False
         assert states == [True, False]
         assert stream_closed.wait(timeout=2.0)
+    finally:
+        controller.stop()
+
+
+def test_audio_deactivation_restores_video_fps_timer_interval(qtbot) -> None:
+    from muzhen.ui.playback_controller import PlaybackController
+
+    audio = _StubAudioPlayer(start_result=True)
+    audio.pts_ms = 0
+
+    def stream_factory(_video_path: Path, _start_raw_ms: int) -> Iterator[tuple[int, int, np.ndarray]]:
+        for idx in range(6):
+            yield (idx, idx * 40, np.full((16, 16, 3), idx, dtype=np.uint8))
+
+    controller = PlaybackController(audio, frame_stream_factory=stream_factory)
+    emitted: list[tuple[int, int]] = []
+    controller.frame_ready.connect(
+        lambda frame_idx, pts_ms, _bgr: emitted.append((frame_idx, pts_ms))
+    )
+
+    try:
+        assert controller.start(Path("dummy.mp4"), 0, 25.0) is True
+        assert controller._timer.isActive() is True
+        assert controller._timer.interval() == 15
+
+        audio.pts_ms = 40
+        assert controller.tick() is True
+        assert controller._timer.interval() == 15
+
+        audio.pts_ms = None
+        assert controller.tick() is True
+        assert controller._timer.interval() == 40
+
+        assert controller.tick() is True
+        assert len(emitted) >= 3
+        assert [pts for _, pts in emitted] == sorted(pts for _, pts in emitted)
+    finally:
+        controller.stop()
+
+
+def test_bump_generation_while_playing_stops_timer_and_closes_stream(qtbot) -> None:
+    from muzhen.ui.playback_controller import PlaybackController
+
+    audio = _StubAudioPlayer(start_result=False)
+    closed_events: list[threading.Event] = []
+
+    def stream_factory(_video_path: Path, _start_raw_ms: int) -> Iterator[tuple[int, int, np.ndarray]]:
+        closed = threading.Event()
+        closed_events.append(closed)
+        try:
+            for idx in range(100):
+                yield (idx, idx * 40, np.zeros((16, 16, 3), dtype=np.uint8))
+        finally:
+            closed.set()
+
+    controller = PlaybackController(audio, frame_stream_factory=stream_factory)
+    states: list[bool] = []
+    controller.playback_state_changed.connect(states.append)
+
+    try:
+        assert controller.start(Path("dummy.mp4"), 0, 25.0) is True
+        assert controller.is_playing is True
+        assert controller._timer.isActive() is True
+        gen_before = controller.generation_id
+
+        gen_after = controller.bump_generation()
+        assert gen_after > gen_before
+        assert controller.is_playing is False
+        assert controller._timer.isActive() is False
+        assert states == [True, False]
+        assert len(closed_events) == 1
+        assert closed_events[0].wait(timeout=2.0)
+
+        assert controller.start(Path("dummy.mp4"), 0, 25.0) is True
+        assert controller.is_playing is True
+        controller.stop()
+        assert controller.is_playing is False
+        assert controller._timer.isActive() is False
+        assert len(closed_events) == 2
+        assert closed_events[1].wait(timeout=2.0)
     finally:
         controller.stop()

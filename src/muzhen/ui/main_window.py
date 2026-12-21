@@ -2361,6 +2361,7 @@ class MainWindow(QMainWindow):
             self._set_status("status_playback_error", error=exc)
             return
 
+        self.review_table.cancel_pending_row_seek()
         self._play_iter = None
         started = self._playback.start(self._video_path, start_raw, fps)
         if started and wrapped:
@@ -2993,22 +2994,30 @@ class MainWindow(QMainWindow):
         if not self._confirm_discard_unsaved_edits():
             event.ignore()
             return
-        geom_b64 = bytes(self.saveGeometry().toBase64()).decode("ascii")
-        raw_sizes = self.workbench_splitter.sizes()
-        if len(raw_sizes) == 3:
-            left = raw_sizes[0] if raw_sizes[0] > 0 else self._saved_settings_width
-            splitter_sizes = [
-                max(1, int(left)),
-                max(1, int(raw_sizes[1])),
-                max(1, int(raw_sizes[2])),
-            ]
-        else:
-            splitter_sizes = [int(s) for s in raw_sizes if s > 0]
-        self._save_settings(
-            window_geometry_b64=geom_b64,
-            splitter_sizes=splitter_sizes,
-            settings_visible=bool(self.btn_toggle_settings.isChecked()),
-        )
+        if self.isVisible() and not self.isMinimized():
+            layout_updates: dict[str, Any] = {
+                "window_geometry_b64": bytes(self.saveGeometry().toBase64()).decode("ascii"),
+                "settings_visible": bool(self.btn_toggle_settings.isChecked()),
+            }
+            raw_sizes = self.workbench_splitter.sizes()
+            if len(raw_sizes) == 3 and raw_sizes[1] > 0 and raw_sizes[2] > 0:
+                if self.settings_panel.isVisible() and raw_sizes[0] > 0:
+                    layout_updates["splitter_sizes"] = [
+                        int(raw_sizes[0]),
+                        int(raw_sizes[1]),
+                        int(raw_sizes[2]),
+                    ]
+                elif not self.settings_panel.isVisible():
+                    total = int(raw_sizes[1]) + int(raw_sizes[2])
+                    left = max(244, min(380, int(self._saved_settings_width)))
+                    rem = max(2, total - left)
+                    mid = max(
+                        1,
+                        min(rem - 1, int(round(rem * int(raw_sizes[1]) / max(1, total)))),
+                    )
+                    right = max(1, rem - mid)
+                    layout_updates["splitter_sizes"] = [left, mid, right]
+            self._save_settings(**layout_updates)
         self._disconnect_focus_tracking()
         self._discord_rpc.stop()
         if self._update_startup_timer.isActive():

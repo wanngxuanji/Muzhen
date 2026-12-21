@@ -4561,3 +4561,35 @@ def test_seek_clears_stale_test_result_label_and_retranslate_updates_flag_reason
     assert window.test_result_label.text() == ""
     assert window.test_result_label.toolTip() == ""
     window.close()
+
+
+def test_close_before_show_does_not_overwrite_persisted_splitter_or_geometry(
+    qtbot, tmp_path: Path
+) -> None:
+    from muzhen.core.settings import AppSettingsStore
+    from muzhen.ui.main_window import MainWindow
+
+    cfg_dir = tmp_path / "cfg"
+    store = AppSettingsStore(path=cfg_dir / "settings.json")
+    sentinel_geom = "AQIDBA=="
+    store.update(
+        splitter_sizes=[268, 456, 436],
+        window_geometry_b64=sentinel_geom,
+        settings_visible=False,
+    )
+
+    window = MainWindow(
+        preset_store=PresetStore(config_dir=cfg_dir),
+        settings_store=store,
+        auto_check_updates=False,
+        enable_discord_rpc=False,
+        language="en",
+    )
+    qtbot.addWidget(window)
+    assert window.isVisible() is False
+    window.close()
+
+    after = store.load()
+    assert after.splitter_sizes == [268, 456, 436]
+    assert after.window_geometry_b64 == sentinel_geom
+    assert after.settings_visible is False
