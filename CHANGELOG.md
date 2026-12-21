@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.1] - 2026-12-21
+
+### Fixed
+- **480p OCR Edge-Character Recovery & GPU Fallback**: Raised the Stage 2 low-resolution ROI upscale floor to `96 px` (`_MIN_OCR_HEIGHT = 96`), decoupled Stage 2 into `Det → horizontal box expansion (+0.45 × box height, clamped against ROI bounds and adjacent same-line boxes) → Rec`, preserved inline baseline flat Hanzi (`一`, `二`, `三`) in `_is_outlier_tiny_hanzi`, and added runtime DirectML-to-CPU fallback in both `recognize_roi()` and `detect_grid_batch()`.
+- **QA Flagging & Core Pipeline Robustness**: Flagged visually confusable ASCII characters directly touching Hanzi (`Confusable ASCII: ...`, e.g. `+字键`) outside protected tokens (`C++`, `3/4`, etc.), fixed WebVTT escaping order (`&` → `&amp;`, `<` → `&lt;`, `-->` → `--&gt;`), hardened `VideoReader` against trailing corrupt FFmpeg packets and backward PTS resets, corrected 4-wedge directional outline filtering and `uint16` temporal mask accumulation in `subtitle_mask.py`, and backed up corrupt `presets.json` / `update_prefs.json` atomically to `.corrupt` instead of silently overwriting on transient I/O errors.
+- **Discord RPC & Audio Preview Stability**: Eliminated the 100% CPU busy-wait reconnect spin in `DiscordRpcClient._worker_loop`, unblocked hung Windows Named Pipe reads on `stop()` via `CancelIoEx`, hardened multi-`PING` and `ERROR` IPC handling + Unix socket UID verification; isolated `AudioPreviewPlayer` decoder threads by `_session_id`, synchronized `_audio_origin_ms`, aligned PCM sink writes to `_bytes_per_frame`, and deactivated stalled/errored sinks cleanly so video preview never hangs.
+- **Updater URL & SemVer Security**: Enforced HTTPS-only allowlisted GitHub hosts (`is_safe_update_url`), pre-redirect hop validation (`_SafeRedirectHandler`), a `1 MiB` response cap, and SemVer 2.0.0 pre-release ordering (`2.2.0 > 2.2.0-rc1`).
+- **UI Focus, Timeline Seek & Destructive Action Guards**: Fixed the Settings focus trap when clicking the Program Monitor or transport controls, restored `StrongFocus` on `UpdateDialog` buttons, enabled direct groove click-to-seek and drag on `TrimRangeSlider`, rejected `set_trim_in() >= duration_ms` (`status_trim_in_end` across EN/VI/ZH), added confirmation before deleting ROI presets or discarding fresh unexported extractions (preserving `ReviewTable.is_dirty()` Undo-to-clean semantics), and preserved `Low confidence` flags during `Replace All`.
+- **Non-Blocking Shutdown, Frozen Smoke-Test & CI/Release Security**: Isolated retiring update-check threads from `_is_running()`, replaced unbounded `closeEvent()` thread waits with bounded waits + safe detachment, added `enable_discord_rpc=False` and RapidOCR module/YAML verification to `--smoke-test`, isolated `pytest` from host `%LOCALAPPDATA%`, and enforced version parity + scoped `contents: write` permissions in `.github/workflows/release.yml`.
+
 ## [2.2.0] - 2026-11-28
 
 ### Added
