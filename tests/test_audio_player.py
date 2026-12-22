@@ -729,3 +729,57 @@ def test_select_audio_format_fallback_chain_and_eof_drain_clock(qtbot, monkeypat
     assert pts_later == 2000
     assert pts_later > pts_mid
     player.stop()
+
+
+def test_audio_player_accepts_native_pyside6_qtaudio_error_enum(qtbot, monkeypatch):
+    from PySide6.QtMultimedia import QAudioSink, QMediaDevices, QtAudio
+    import muzhen.core.audio_player as ap_mod
+
+    class _NativeEnumSink(_FakeAudioSink):
+        def __init__(self, device, fmt, parent=None) -> None:
+            super().__init__(device, fmt, parent)
+            self._err = QtAudio.Error.NoError
+
+        def error(self):
+            return self._err
+
+    player = AudioPreviewPlayer()
+    device = _FakeAudioDevice()
+    sink = _NativeEnumSink(device, device.preferredFormat(), player)
+    player._sink = sink
+    player._io_device = sink._io
+    player._active = True
+    player._bytes_per_frame = 4
+    player._wall_start = time.monotonic()
+    player._last_progress_wall = player._wall_start
+
+    with player._cond:
+        player._queue.append(b"\x01\x02\x03\x04" * 16)
+        player._queued_bytes = 64
+
+    player._feed_audio()
+    assert player.is_active is True
+    assert sink.total_written == 64
+
+    sink._err = QtAudio.Error.UnderrunError
+    with player._cond:
+        player._queue.append(b"\x05\x06\x07\x08" * 8)
+        player._queued_bytes = 32
+    player._feed_audio()
+    assert player.is_active is True
+    assert sink.total_written == 96
+
+    sink._err = QtAudio.Error.IOError
+    player._feed_audio()
+    assert player.is_active is False
+
+    real_dev = QMediaDevices.defaultAudioOutput()
+    if not real_dev.isNull():
+        selected = _select_audio_format(real_dev)
+        if selected is not None:
+            real_sink = QAudioSink(real_dev, selected[0])
+            try:
+                assert ap_mod._is_benign_audio_error(real_sink.error()) is True
+            finally:
+                real_sink.stop()
+    player.stop()

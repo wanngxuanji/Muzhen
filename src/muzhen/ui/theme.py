@@ -508,14 +508,12 @@ QPushButton[variant="toggle"]:pressed {
     background-color: __TOOL_PRESSED_BG__;
 }
 
-QPushButton[variant="toggle"][checked="true"],
 QPushButton[variant="toggle"]:checked {
     background-color: rgba(45, 140, 235, 0.24);
     color: #F3F3F3;
     border: 1px solid #4CC2FF;
 }
 
-QPushButton[variant="toggle"][checked="true"]:hover,
 QPushButton[variant="toggle"]:checked:hover {
     background-color: rgba(45, 140, 235, 0.34);
     border-color: #4CC2FF;

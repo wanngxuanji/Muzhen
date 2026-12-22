@@ -5176,3 +5176,75 @@ def test_settings_toggle_animation_completes_synchronously_in_offscreen_mode(
     assert window.settings_panel.maximumWidth() == 380
 
     window.close()
+
+
+def test_main_window_paint_event_clears_translucent_backing_store_without_trails(
+    qtbot, tmp_path: Path
+):
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QColor, QImage, QPainter, QRegion
+    from PySide6.QtWidgets import QApplication
+    from muzhen.core.settings import AppSettingsStore
+    from muzhen.ui.main_window import MainWindow
+    from muzhen.ui.theme import apply_studio_theme
+
+    app = QApplication.instance()
+    assert isinstance(app, QApplication)
+    prev_qss = app.styleSheet()
+    prev_prop = app.property("_muzhen_translucent_qss")
+    try:
+        apply_studio_theme(app, translucent=True)
+        window = MainWindow(
+            preset_store=PresetStore(config_dir=tmp_path / "cfg"),
+            settings_store=AppSettingsStore(tmp_path / "cfg" / "settings.json"),
+            auto_check_updates=False,
+            enable_discord_rpc=False,
+            language="en",
+        )
+        qtbot.addWidget(window)
+        window.resize(1160, 680)
+        window._translucent_active = True
+        window.show()
+        QApplication.processEvents()
+
+        target = QImage(window.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        target.fill(QColor(76, 194, 255, 220))
+        painter = QPainter(target)
+        try:
+            window.render(
+                painter,
+                QPoint(0, 0),
+                QRegion(window.rect()),
+                window.RenderFlag.DrawWindowBackground,
+            )
+        finally:
+            painter.end()
+
+        sample = target.pixelColor(window.width() // 2, window.height() // 2)
+        assert sample.getRgb() == (0, 0, 0, 0)
+
+        window._translucent_active = False
+        apply_studio_theme(app, translucent=False)
+        solid_target = QImage(window.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        solid_target.fill(QColor(76, 194, 255, 220))
+        solid_painter = QPainter(solid_target)
+        try:
+            window.render(
+                solid_painter,
+                QPoint(0, 0),
+                QRegion(window.rect()),
+                window.RenderFlag.DrawWindowBackground,
+            )
+        finally:
+            solid_painter.end()
+
+        solid_sample = solid_target.pixelColor(window.width() // 2, window.height() // 2)
+        assert solid_sample.alpha() == 255
+        assert solid_sample.red() == 25
+        assert solid_sample.green() == 25
+        assert solid_sample.blue() == 25
+
+        window.close()
+    finally:
+        app.setProperty("_muzhen_translucent_qss", prev_prop)
+        app.setStyleSheet(prev_qss)

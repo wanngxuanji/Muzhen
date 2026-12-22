@@ -1389,6 +1389,20 @@ class MainWindow(QMainWindow):
             self._clamp_window_to_screen()
             self.set_backdrop_mode(self._backdrop_mode, persist=False)
 
+    def paintEvent(self, event: QPaintEvent) -> None:
+        """Clear dirty regions to transparent while Mica/Acrylic translucency is active."""
+        if self._translucent_active:
+            painter = QPainter(self)
+            try:
+                painter.setCompositionMode(
+                    QPainter.CompositionMode.CompositionMode_Source
+                )
+                painter.fillRect(event.rect(), Qt.GlobalColor.transparent)
+            finally:
+                painter.end()
+            return
+        super().paintEvent(event)
+
     def nativeEvent(
         self, eventType: QByteArray | bytes, message: int
     ) -> tuple[bool, int]:

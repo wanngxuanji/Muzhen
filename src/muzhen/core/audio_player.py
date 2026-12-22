@@ -24,6 +24,26 @@ _BUFFER_SECONDS = 0.25
 _MAX_PREPEND_SILENCE_MS = 500
 _PREBUFFER_WAIT_SEC = 0.08
 _STALL_TIMEOUT_SEC = 1.5
+_BENIGN_AUDIO_ERROR_VALUES: frozenset[int] = frozenset(
+    {
+        int(QAudio.Error.NoError.value),
+        int(QAudio.Error.UnderrunError.value),
+    }
+)
+
+
+def _is_benign_audio_error(err: object) -> bool:
+    """Return True for NoError/UnderrunError across QAudio.Error and QtAudio.Error."""
+    if err in (QAudio.Error.NoError, QAudio.Error.UnderrunError):
+        return True
+    err_name = getattr(err, "name", None)
+    err_val = getattr(err, "value", None)
+    if isinstance(err_name, str) and isinstance(err_val, int):
+        return (
+            err_name in ("NoError", "UnderrunError")
+            and err_val in _BENIGN_AUDIO_ERROR_VALUES
+        )
+    return False
 
 
 def _select_audio_format(
@@ -279,7 +299,7 @@ class AudioPreviewPlayer(QObject):
         error_fn = getattr(self._sink, "error", None)
         if callable(error_fn):
             err = error_fn()
-            if err not in (QAudio.Error.NoError, QAudio.Error.UnderrunError):
+            if not _is_benign_audio_error(err):
                 logger.warning("Audio sink reported fatal error: %s", err)
                 self.stop()
                 return
