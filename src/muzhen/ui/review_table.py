@@ -9,16 +9,20 @@ import re
 import time
 
 from PySide6.QtCore import (
+    QAbstractAnimation,
+    QEasingCurve,
     QEvent,
     QItemSelectionModel,
     QMetaMethod,
     QObject,
+    QPropertyAnimation,
+    QRectF,
     QSize,
     Qt,
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QColor, QFont, QKeyEvent, QPixmap, QResizeEvent
+from PySide6.QtGui import QColor, QFont, QKeyEvent, QPainter, QPixmap, QResizeEvent
 from PySide6.QtWidgets import (
     QAbstractItemDelegate,
     QAbstractItemView,
@@ -32,6 +36,8 @@ from PySide6.QtWidgets import (
     QRadioButton,
     QSizePolicy,
     QSplitter,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -43,12 +49,17 @@ from muzhen.core.postprocess import format_flag_reason, text_similarity
 from muzhen.exporters.srt_exporter import format_srt_time
 from muzhen.ui.i18n import localize_flag_reason, tr
 from muzhen.ui.icons import make_icon
+from muzhen.ui.win32_backdrop import is_os_animations_enabled
 
 _COL_STT = 0
 _COL_START = 1
 _COL_END = 2
 _COL_CONF = 3
 _COL_TEXT = 4
+
+_FLAGGED_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+_FIND_BAR_ANIM_MS = 155
+_QWIDGETSIZE_MAX = 16777215
 
 _MIN_DURATION_WARN_MS = 120
 _DEFAULT_FRAME_STEP_MS = 40
@@ -117,15 +128,16 @@ def _reevaluate_flag_after_bulk_replace(ev: SubtitleEvent) -> None:
 class _CompactButton(QPushButton):
     """QPushButton whose minimumSizeHint tracks content width instead of Qt's 80px default."""
 
-    def __init__(self, *args, **kwargs) -> None:
+    def __init__(self, *args, max_min_width: int = 132, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        self._max_min_width = max(24, int(max_min_width))
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
 
     def minimumSizeHint(self) -> QSize:
         hint = super().minimumSizeHint()
         text_w = self.fontMetrics().horizontalAdvance(self.text()) if self.text() else 0
         icon_w = self.iconSize().width() + (4 if text_w else 0) if not self.icon().isNull() else 0
-        compact_w = max(24, min(text_w + icon_w + 10, 84))
+        compact_w = max(24, min(text_w + icon_w + 14, self._max_min_width))
         return QSize(min(hint.width(), compact_w), hint.height())
 
 
@@ -172,6 +184,36 @@ class _SubtitleTableWidget(QTableWidget):
         )
 
 
+class _FluentSubtitleDelegate(QStyledItemDelegate):
+    """Custom item delegate adding a crisp Fluent amber accent pill on flagged rows."""
+
+    def paint(
+        self,
+        painter: QPainter,
+        option: QStyleOptionViewItem,
+        index,
+    ) -> None:
+        super().paint(painter, option, index)
+        if index.column() == _COL_STT and bool(index.data(_FLAGGED_ROLE)):
+            painter.save()
+            try:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor("#E5B54D"))
+                rect = option.rect
+                inset = min(4.0, max(1.0, rect.height() * 0.2))
+                pill_h = max(4.0, float(rect.height()) - 2.0 * inset)
+                pill_rect = QRectF(
+                    float(rect.left()) + 2.0,
+                    float(rect.top()) + inset,
+                    3.0,
+                    pill_h,
+                )
+                painter.drawRoundedRect(pill_rect, 1.5, 1.5)
+            finally:
+                painter.restore()
+
+
 class ReviewTable(QWidget):
     """Editable subtitle review table with QA mini-inspector, video timing sync, and undo/redo."""
 
@@ -212,6 +254,9 @@ class ReviewTable(QWidget):
         self._last_emitted_dirty: bool = False
         self._last_nudge_ts: float = 0.0
         self._last_nudge_master_idx: int | None = None
+        self._find_status_key: str | None = None
+        self._find_status_kwargs: dict[str, int] = {}
+        self._find_bar_anim_target_visible: bool = False
 
         self._mono_font = QFont("Cascadia Mono")
         self._mono_font.setStyleHint(QFont.StyleHint.Monospace)
@@ -331,9 +376,17 @@ class ReviewTable(QWidget):
 
         self.find_bar = QFrame()
         self.find_bar.setObjectName("findReplaceBar")
-        find_layout = QHBoxLayout(self.find_bar)
-        find_layout.setContentsMargins(6, 3, 6, 3)
-        find_layout.setSpacing(4)
+        find_root = QVBoxLayout(self.find_bar)
+        find_root.setContentsMargins(6, 4, 6, 4)
+        find_root.setSpacing(4)
+
+        find_row = QHBoxLayout()
+        find_row.setContentsMargins(0, 0, 0, 0)
+        find_row.setSpacing(4)
+
+        replace_row = QHBoxLayout()
+        replace_row.setContentsMargins(0, 0, 0, 0)
+        replace_row.setSpacing(4)
 
         self.find_edit = QLineEdit()
         self.find_edit.setPlaceholderText("Find...")
@@ -368,7 +421,7 @@ class ReviewTable(QWidget):
         self.btn_replace_one.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_replace_one.setToolTip("Replace in selected row")
 
-        self.btn_replace_all = _CompactButton("Replace All")
+        self.btn_replace_all = _CompactButton("Replace All", max_min_width=168)
         self.btn_replace_all.setProperty("variant", "timing")
         self.btn_replace_all.setFixedHeight(24)
         self.btn_replace_all.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -387,15 +440,25 @@ class ReviewTable(QWidget):
         self.btn_close_find.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_close_find.setToolTip("Close Find bar (Esc)")
 
-        find_layout.addWidget(self.find_edit, 1)
-        find_layout.addWidget(self.btn_find_prev)
-        find_layout.addWidget(self.btn_find_next)
-        find_layout.addWidget(self.replace_edit, 1)
-        find_layout.addWidget(self.btn_replace_one)
-        find_layout.addWidget(self.btn_replace_all)
-        find_layout.addWidget(self.lbl_find_status)
-        find_layout.addWidget(self.btn_close_find)
+        find_row.addWidget(self.find_edit, 1)
+        find_row.addWidget(self.btn_find_prev)
+        find_row.addWidget(self.btn_find_next)
+        find_row.addWidget(self.lbl_find_status)
+        find_row.addWidget(self.btn_close_find)
+
+        replace_row.addWidget(self.replace_edit, 1)
+        replace_row.addWidget(self.btn_replace_one)
+        replace_row.addWidget(self.btn_replace_all)
+
+        find_root.addLayout(find_row)
+        find_root.addLayout(replace_row)
         self.find_bar.setVisible(False)
+        self._find_bar_anim = QPropertyAnimation(
+            self.find_bar, b"maximumHeight", self
+        )
+        self._find_bar_anim.setDuration(_FIND_BAR_ANIM_MS)
+        self._find_bar_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._find_bar_anim.finished.connect(self._on_find_bar_anim_finished)
         root.addWidget(self.find_bar)
 
         splitter = QSplitter(Qt.Orientation.Vertical)
@@ -407,6 +470,10 @@ class ReviewTable(QWidget):
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._row_delegate = _FluentSubtitleDelegate(self.table)
+        self.table.setItemDelegate(self._row_delegate)
         self.table.setEditTriggers(
             QAbstractItemView.EditTrigger.DoubleClicked
             | QAbstractItemView.EditTrigger.EditKeyPressed
@@ -454,7 +521,7 @@ class ReviewTable(QWidget):
         self.lbl_flag_reason.setSizePolicy(
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
         )
-        self.btn_mark_ok = _CompactButton("Mark OK")
+        self.btn_mark_ok = _CompactButton("Mark OK", max_min_width=168)
         self.btn_mark_ok.setProperty("variant", "ok")
         self.btn_mark_ok.setIcon(make_icon("check", color="#10B981", size=12))
         self.btn_mark_ok.setIconSize(QSize(12, 12))
@@ -614,11 +681,18 @@ class ReviewTable(QWidget):
         self.btn_nudge_fwd.setToolTip(tr(lang, "tip_nudge_fwd"))
 
         self._populating = True
+        self.table.setUpdatesEnabled(False)
         try:
             for row_idx, master_idx in self._visible_row_master_pairs():
                 self._apply_row_style(row_idx, self._events[master_idx])
         finally:
+            self.table.setUpdatesEnabled(True)
             self._populating = False
+
+        if self._find_status_key is not None:
+            self.lbl_find_status.setText(
+                tr(lang, self._find_status_key, **self._find_status_kwargs)
+            )
 
         cur_row = self._selected_visible_row()
         if cur_row >= 0:
@@ -709,6 +783,8 @@ class ReviewTable(QWidget):
         self._clean_revision = 0
         self._next_revision_id = 1
         self._reset_nudge_coalesce()
+        self._find_status_key = None
+        self._find_status_kwargs = {}
         self._update_filter_counts()
         self._rebuild_rows()
         self._refresh_find_status()
@@ -748,6 +824,8 @@ class ReviewTable(QWidget):
         self._clean_revision = 0
         self._next_revision_id = 1
         self._reset_nudge_coalesce()
+        self._find_status_key = None
+        self._find_status_kwargs = {}
         self._last_selected_master_idx = None
         self._selection_changed_just_seeked = False
         self._raw_pixmap = None
@@ -1290,9 +1368,51 @@ class ReviewTable(QWidget):
         self.events_modified.emit()
         return True
 
+    def _set_find_bar_visible(self, visible: bool) -> None:
+        if self._find_bar_anim.state() == QAbstractAnimation.State.Running:
+            self._find_bar_anim.stop()
+        self._find_bar_anim_target_visible = bool(visible)
+        if not is_os_animations_enabled() or not self.isVisible():
+            self.find_bar.setMaximumHeight(_QWIDGETSIZE_MAX)
+            self.find_bar.setVisible(self._find_bar_anim_target_visible)
+            return
+
+        if self._find_bar_anim_target_visible:
+            self.find_bar.setMaximumHeight(_QWIDGETSIZE_MAX)
+            target_h = max(1, self.find_bar.sizeHint().height())
+            start_h = self.find_bar.height() if self.find_bar.isVisible() else 0
+            start_h = max(0, min(start_h, target_h))
+            self.find_bar.setMaximumHeight(start_h)
+            self.find_bar.setVisible(True)
+            if start_h == target_h:
+                self.find_bar.setMaximumHeight(_QWIDGETSIZE_MAX)
+                return
+            self._find_bar_anim.setStartValue(start_h)
+            self._find_bar_anim.setEndValue(target_h)
+            self._find_bar_anim.start()
+            return
+
+        if not self.find_bar.isVisible():
+            self.find_bar.setMaximumHeight(_QWIDGETSIZE_MAX)
+            return
+        start_h = max(0, self.find_bar.height())
+        if start_h == 0:
+            self.find_bar.setVisible(False)
+            self.find_bar.setMaximumHeight(_QWIDGETSIZE_MAX)
+            return
+        self.find_bar.setMaximumHeight(start_h)
+        self._find_bar_anim.setStartValue(start_h)
+        self._find_bar_anim.setEndValue(0)
+        self._find_bar_anim.start()
+
+    def _on_find_bar_anim_finished(self) -> None:
+        if not self._find_bar_anim_target_visible:
+            self.find_bar.setVisible(False)
+        self.find_bar.setMaximumHeight(_QWIDGETSIZE_MAX)
+
     def open_find_bar(self, focus_replace: bool = False) -> None:
         """Show the inline Find & Replace bar and focus the Find or Replace input."""
-        self.find_bar.setVisible(True)
+        self._set_find_bar_visible(True)
         target = self.replace_edit if focus_replace else self.find_edit
         target.setFocus()
         target.selectAll()
@@ -1300,7 +1420,7 @@ class ReviewTable(QWidget):
 
     def close_find_bar(self) -> None:
         """Hide the inline Find & Replace bar and return focus to the table."""
-        self.find_bar.setVisible(False)
+        self._set_find_bar_visible(False)
         self.table.setFocus()
 
     def _visible_row_master_pairs(self) -> list[tuple[int, int]]:
@@ -1324,10 +1444,27 @@ class ReviewTable(QWidget):
             if query in self._events[master_idx].text.lower()
         ]
 
-    def _refresh_find_status(self, *, custom_text: str | None = None) -> None:
+    def _refresh_find_status(
+        self,
+        *,
+        custom_text: str | None = None,
+        custom_key: str | None = None,
+        custom_kwargs: dict[str, int] | None = None,
+    ) -> None:
+        if custom_key is not None:
+            self._find_status_key = custom_key
+            self._find_status_kwargs = dict(custom_kwargs) if custom_kwargs else {}
+            self.lbl_find_status.setText(
+                tr(self._lang, self._find_status_key, **self._find_status_kwargs)
+            )
+            return
         if custom_text is not None:
+            self._find_status_key = None
+            self._find_status_kwargs = {}
             self.lbl_find_status.setText(custom_text)
             return
+        self._find_status_key = None
+        self._find_status_kwargs = {}
         needle = self.find_edit.text()
         if not needle:
             self.lbl_find_status.setText("")
@@ -1362,6 +1499,8 @@ class ReviewTable(QWidget):
         else:
             target_row, pos = target
         self._select_and_scroll_row(target_row)
+        self._find_status_key = None
+        self._find_status_kwargs = {}
         self.lbl_find_status.setText(f"{pos + 1}/{len(matches)}")
         return True
 
@@ -1381,6 +1520,8 @@ class ReviewTable(QWidget):
         else:
             target_row, pos = target
         self._select_and_scroll_row(target_row)
+        self._find_status_key = None
+        self._find_status_kwargs = {}
         self.lbl_find_status.setText(f"{pos + 1}/{len(matches)}")
         return True
 
@@ -1450,12 +1591,13 @@ class ReviewTable(QWidget):
                 pending.append((row_idx, master_idx, new_text, n_subs))
 
         if not pending:
-            self._refresh_find_status(custom_text=tr(self._lang, "find_replaced_zero"))
+            self._refresh_find_status(custom_key="find_replaced_zero")
             return 0
 
         self._push_undo_snapshot()
         total_replaced = 0
         self._populating = True
+        self.table.setUpdatesEnabled(False)
         try:
             for row_idx, master_idx, new_text, n_subs in pending:
                 ev = self._events[master_idx]
@@ -1467,13 +1609,15 @@ class ReviewTable(QWidget):
                 self._apply_row_style(row_idx, ev)
                 total_replaced += n_subs
         finally:
+            self.table.setUpdatesEnabled(True)
             self._populating = False
 
         self._update_filter_counts()
         self._update_inspector_for_row(self._selected_visible_row())
         self._update_action_buttons_state()
         self._refresh_find_status(
-            custom_text=tr(self._lang, "find_replaced_count", count=total_replaced)
+            custom_key="find_replaced_count",
+            custom_kwargs={"count": total_replaced},
         )
         self.events_changed.emit()
         self.events_modified.emit()
@@ -1497,6 +1641,7 @@ class ReviewTable(QWidget):
         stt_item = self.table.item(row_idx, _COL_STT)
         if stt_item is not None:
             stt_item.setText(f"{ev.index} !" if ev.flagged else str(ev.index))
+            stt_item.setData(_FLAGGED_ROLE, bool(ev.flagged))
 
         tooltip = (
             (
@@ -1542,6 +1687,7 @@ class ReviewTable(QWidget):
         ]
 
         self._populating = True
+        self.table.setUpdatesEnabled(False)
         try:
             self.table.setRowCount(len(visible_pairs))
             for row_idx, (master_idx, ev) in enumerate(visible_pairs):
@@ -1583,6 +1729,7 @@ class ReviewTable(QWidget):
                     self.table.setItem(row_idx, col_idx, cell)
                 self._apply_row_style(row_idx, ev)
         finally:
+            self.table.setUpdatesEnabled(True)
             self._populating = False
 
         if visible_pairs:
@@ -1764,11 +1911,16 @@ class ReviewTable(QWidget):
             return
         target_size = self.preview_label.size()
         if target_size.width() > 10 and target_size.height() > 10:
+            dpr = max(1.0, float(self.preview_label.devicePixelRatioF()))
+            phys_w = max(1, int(round(target_size.width() * dpr)))
+            phys_h = max(1, int(round(target_size.height() * dpr)))
             scaled = self._raw_pixmap.scaled(
-                target_size,
+                phys_w,
+                phys_h,
                 Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.SmoothTransformation,
             )
+            scaled.setDevicePixelRatio(dpr)
         else:
             scaled = self._raw_pixmap
         self.preview_label.setPixmap(scaled)

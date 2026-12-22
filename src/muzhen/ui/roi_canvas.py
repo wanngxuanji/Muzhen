@@ -5,17 +5,16 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
-import cv2
 import numpy as np
-from PySide6.QtCore import QMimeData, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QMimeData, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
     QDropEvent,
+    QFocusEvent,
     QImage,
     QMouseEvent,
     QPainter,
-    QPainterPath,
     QPaintEvent,
     QPen,
     QPixmap,
@@ -116,43 +115,107 @@ class RoiCanvas(QWidget):
         self.update()
         self.roi_changed.emit(self._roi)
 
+    def _clear_frame_state(self) -> None:
+        self._frame_bgr = None
+        self._frame_pixmap = None
+        self._mask_pixmap = None
+        self._mask_is_full_frame = False
+        self._drag_mode = None
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.update()
+
     def set_frame(
         self,
         bgr_frame: np.ndarray | None,
         mask: np.ndarray | None = None,
     ) -> None:
         """Update the displayed BGR video frame and optional binary mask overlay."""
-        if bgr_frame is None or bgr_frame.size == 0 or bgr_frame.ndim < 2:
-            self._frame_bgr = None
-            self._frame_pixmap = None
-            self._mask_pixmap = None
-            self._mask_is_full_frame = False
-            self._drag_mode = None
-            self.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.update()
+        if (
+            bgr_frame is None
+            or bgr_frame.size == 0
+            or bgr_frame.ndim < 2
+            or bgr_frame.ndim > 3
+        ):
+            self._clear_frame_state()
+            return
+
+        if bgr_frame.ndim == 2:
+            gray = (
+                bgr_frame
+                if (
+                    bgr_frame.dtype == np.uint8
+                    and bgr_frame.flags["C_CONTIGUOUS"]
+                )
+                else np.ascontiguousarray(bgr_frame, dtype=np.uint8)
+            )
+            fh, fw = gray.shape[:2]
+            qimg = QImage(
+                gray.data,
+                fw,
+                fh,
+                int(gray.strides[0]),
+                QImage.Format.Format_Grayscale8,
+            )
+            self._frame_pixmap = QPixmap.fromImage(qimg)
+        elif bgr_frame.shape[2] == 1:
+            gray = np.ascontiguousarray(bgr_frame[:, :, 0], dtype=np.uint8)
+            fh, fw = gray.shape[:2]
+            qimg = QImage(
+                gray.data,
+                fw,
+                fh,
+                int(gray.strides[0]),
+                QImage.Format.Format_Grayscale8,
+            )
+            self._frame_pixmap = QPixmap.fromImage(qimg)
+        elif bgr_frame.shape[2] >= 3:
+            if (
+                bgr_frame.shape[2] == 3
+                and bgr_frame.dtype == np.uint8
+                and bgr_frame.flags["C_CONTIGUOUS"]
+            ):
+                bgr = bgr_frame
+            else:
+                bgr = np.ascontiguousarray(bgr_frame[:, :, :3], dtype=np.uint8)
+            fh, fw = bgr.shape[:2]
+            qimg = QImage(
+                bgr.data,
+                fw,
+                fh,
+                int(bgr.strides[0]),
+                QImage.Format.Format_BGR888,
+            )
+            self._frame_pixmap = QPixmap.fromImage(qimg)
+        else:
+            self._clear_frame_state()
             return
 
         self._frame_bgr = bgr_frame
-        if bgr_frame.ndim == 2:
-            rgb = cv2.cvtColor(bgr_frame, cv2.COLOR_GRAY2RGB)
-        else:
-            rgb = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
-        rgb = np.ascontiguousarray(rgb)
-        fh, fw = rgb.shape[:2]
-        qimg = QImage(rgb.data, fw, fh, fw * 3, QImage.Format.Format_RGB888).copy()
-        self._frame_pixmap = QPixmap.fromImage(qimg)
         self.setCursor(Qt.CursorShape.CrossCursor)
 
         self._mask_pixmap = None
         self._mask_is_full_frame = False
-        if mask is not None and mask.size > 0 and mask.ndim >= 2:
-            mh, mw = mask.shape[:2]
-            rgba = np.zeros((mh, mw, 4), dtype=np.uint8)
-            active = mask > 0
-            rgba[active] = (0, 230, 140, 155)
-            mask_qimg = QImage(rgba.data, mw, mh, mw * 4, QImage.Format.Format_RGBA8888).copy()
-            self._mask_pixmap = QPixmap.fromImage(mask_qimg)
-            self._mask_is_full_frame = (mh == fh and mw == fw)
+        if mask is not None and mask.size > 0:
+            active: np.ndarray | None
+            if mask.ndim == 2:
+                active = mask > 0
+            elif mask.ndim == 3 and mask.shape[2] > 0:
+                active = np.any(mask > 0, axis=2)
+            else:
+                active = None
+            if active is not None:
+                mh, mw = active.shape[:2]
+                rgba = np.zeros((mh, mw, 4), dtype=np.uint8)
+                rgba[active] = (0, 230, 140, 155)
+                mask_qimg = QImage(
+                    rgba.data,
+                    mw,
+                    mh,
+                    int(rgba.strides[0]),
+                    QImage.Format.Format_RGBA8888,
+                )
+                self._mask_pixmap = QPixmap.fromImage(mask_qimg)
+                self._mask_is_full_frame = mh == fh and mw == fw
 
         self.update()
 
@@ -329,6 +392,25 @@ class RoiCanvas(QWidget):
             return
         super().mouseReleaseEvent(event)
 
+    def _cancel_drag(self) -> None:
+        if self._drag_mode is None:
+            return
+        self._drag_mode = None
+        self.setCursor(
+            Qt.CursorShape.CrossCursor
+            if self._has_frame()
+            else Qt.CursorShape.PointingHandCursor
+        )
+
+    def focusOutEvent(self, event: QFocusEvent) -> None:
+        self._cancel_drag()
+        super().focusOutEvent(event)
+
+    def changeEvent(self, event: QEvent) -> None:
+        if event.type() == QEvent.Type.EnabledChange and not self.isEnabled():
+            self._cancel_drag()
+        super().changeEvent(event)
+
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         if self.isEnabled() and extract_dropped_video_path(event.mimeData()) is not None:
             event.acceptProposedAction()
@@ -350,6 +432,7 @@ class RoiCanvas(QWidget):
         painter = QPainter(self)
         try:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
             painter.fillRect(self.rect(), QColor("#0B0B0B"))
 
             disp = self._display_rect()
@@ -358,11 +441,31 @@ class RoiCanvas(QWidget):
                 painter.drawPixmap(disp, self._frame_pixmap, QRectF(self._frame_pixmap.rect()))
                 roi_rect = self._roi_to_rect(self._roi, disp)
 
-                scrim = QPainterPath()
-                scrim.addRect(disp)
-                hole = QPainterPath()
-                hole.addRect(roi_rect)
-                painter.fillPath(scrim.subtracted(hole), QColor(0, 0, 0, 84))
+                scrim_color = QColor(0, 0, 0, 84)
+                rx1 = max(disp.left(), min(disp.right(), roi_rect.left()))
+                rx2 = max(rx1, min(disp.right(), roi_rect.right()))
+                ry1 = max(disp.top(), min(disp.bottom(), roi_rect.top()))
+                ry2 = max(ry1, min(disp.bottom(), roi_rect.bottom()))
+                if ry1 > disp.top():
+                    painter.fillRect(
+                        QRectF(disp.left(), disp.top(), disp.width(), ry1 - disp.top()),
+                        scrim_color,
+                    )
+                if disp.bottom() > ry2:
+                    painter.fillRect(
+                        QRectF(disp.left(), ry2, disp.width(), disp.bottom() - ry2),
+                        scrim_color,
+                    )
+                if rx1 > disp.left() and ry2 > ry1:
+                    painter.fillRect(
+                        QRectF(disp.left(), ry1, rx1 - disp.left(), ry2 - ry1),
+                        scrim_color,
+                    )
+                if disp.right() > rx2 and ry2 > ry1:
+                    painter.fillRect(
+                        QRectF(rx2, ry1, disp.right() - rx2, ry2 - ry1),
+                        scrim_color,
+                    )
 
                 if self._mask_pixmap is not None and not self._mask_pixmap.isNull():
                     target_rect = disp if self._mask_is_full_frame else roi_rect

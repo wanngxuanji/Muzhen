@@ -4878,3 +4878,301 @@ def test_minimum_size_hint_stays_within_1280x672_across_all_languages_and_backdr
             assert collapsed.height() <= 672, f"{lang_code}/{mode} h={collapsed.height()}"
 
     window.close()
+
+
+def test_review_table_uses_scroll_per_pixel_and_fluent_delegate_preserving_table_api(
+    qtbot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtWidgets import QAbstractItemView
+    import muzhen.ui.review_table as rt_mod
+    from muzhen.ui.review_table import ReviewTable, _SubtitleTableWidget
+    from muzhen.ui.theme import build_studio_dark_qss
+
+    for translucent in (False, True):
+        qss = build_studio_dark_qss(translucent=translucent)
+        assert "QHeaderView {\n    background: transparent;\n    border: none;\n}" in qss
+
+    table = ReviewTable()
+    qtbot.addWidget(table)
+    table.resize(640, 420)
+    table.show()
+
+    assert isinstance(table.table, _SubtitleTableWidget)
+    assert table.table.verticalScrollMode() == QAbstractItemView.ScrollMode.ScrollPerPixel
+    assert table.table.horizontalScrollMode() == QAbstractItemView.ScrollMode.ScrollPerPixel
+
+    delegate_cls = getattr(rt_mod, "_FluentSubtitleDelegate", None)
+    flagged_role = getattr(rt_mod, "_FLAGGED_ROLE", None)
+    assert delegate_cls is not None
+    assert flagged_role is not None
+    assert isinstance(table.table.itemDelegate(), delegate_cls)
+
+    ev_flagged = SubtitleEvent(
+        index=1,
+        start_ms=100,
+        end_ms=900,
+        text="你好\n世界",
+        confidence=0.68,
+        flagged=True,
+        thumbnail_png=_make_png_bytes((220, 140, 60)),
+        flag_reason="Low confidence (0.68)",
+    )
+    ev_clean = SubtitleEvent(
+        index=2,
+        start_ms=1000,
+        end_ms=2200,
+        text="清晰字幕",
+        confidence=0.97,
+        flagged=False,
+        thumbnail_png=_make_png_bytes((60, 180, 120)),
+        flag_reason="",
+    )
+    table.set_events([ev_flagged, ev_clean])
+
+    stt0 = table.table.item(0, 0)
+    stt1 = table.table.item(1, 0)
+    assert stt0 is not None and stt1 is not None
+    assert stt0.data(flagged_role) is True
+    assert stt1.data(flagged_role) is False
+
+    rendered = table.table.viewport().grab()
+    assert not rendered.isNull()
+    assert rendered.width() > 0 and rendered.height() > 0
+
+    assert table.mark_selected_ok() is True
+    assert table.table.item(0, 0).data(flagged_role) is False
+    assert table.undo() is True
+    assert table.table.item(0, 0).data(flagged_role) is True
+
+    captured_pixmaps: list[QPixmap] = []
+    orig_set_pixmap = table.preview_label.setPixmap
+
+    def spy_set_pixmap(pm: QPixmap) -> None:
+        captured_pixmaps.append(QPixmap(pm))
+        orig_set_pixmap(pm)
+
+    monkeypatch.setattr(table.preview_label, "devicePixelRatioF", lambda: 2.0)
+    monkeypatch.setattr(table.preview_label, "setPixmap", spy_set_pixmap)
+    table._update_preview_pixmap()
+    assert len(captured_pixmaps) == 1
+    scaled_pm = captured_pixmaps[0]
+    assert not scaled_pm.isNull()
+    target_size = table.preview_label.size()
+    expected = table._raw_pixmap.scaled(
+        max(1, int(round(target_size.width() * 2.0))),
+        max(1, int(round(target_size.height() * 2.0))),
+        Qt.AspectRatioMode.KeepAspectRatio,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+    assert scaled_pm.size() == expected.size()
+    assert scaled_pm.devicePixelRatio() == pytest.approx(2.0)
+    assert not table.preview_label.pixmap().isNull()
+
+
+def test_review_table_vietnamese_buttons_not_clipped_and_find_status_retranslates(
+    qtbot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtCore import QAbstractAnimation
+    from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout
+    from muzhen.ui.i18n import tr
+    import muzhen.ui.review_table as rt_mod
+    from muzhen.ui.review_table import ReviewTable
+
+    table = ReviewTable()
+    qtbot.addWidget(table)
+    table.resize(640, 420)
+    table.show()
+
+    table.set_language("vi")
+    for btn in (table.btn_mark_ok, table.btn_replace_all):
+        btn.ensurePolished()
+        text_w = btn.fontMetrics().horizontalAdvance(btn.text())
+        icon_w = btn.iconSize().width() + 4 if not btn.icon().isNull() else 0
+        assert btn.minimumSizeHint().width() >= text_w + icon_w + 8
+        assert btn.minimumSizeHint().width() > 84
+
+    find_layout = table.find_bar.layout()
+    assert isinstance(find_layout, QVBoxLayout)
+    assert find_layout.count() == 2
+    assert isinstance(find_layout.itemAt(0).layout(), QHBoxLayout)
+    assert isinstance(find_layout.itemAt(1).layout(), QHBoxLayout)
+
+    table.set_language("en")
+    table.set_events(
+        [
+            SubtitleEvent(1, 0, 500, "foo one", 0.95, False, None),
+            SubtitleEvent(2, 600, 1200, "foo two", 0.95, False, None),
+        ]
+    )
+
+    table.open_find_bar(focus_replace=False)
+    assert table.find_bar.isVisible() is True
+    assert hasattr(table, "_find_bar_anim")
+    assert table._find_bar_anim.state() == QAbstractAnimation.State.Stopped
+
+    table.find_edit.setText("foo")
+    table.replace_edit.setText("bar")
+    assert table.replace_all() == 2
+    assert table.lbl_find_status.text() == tr("en", "find_replaced_count", count=2)
+
+    table.set_language("vi")
+    assert table.lbl_find_status.text() == tr("vi", "find_replaced_count", count=2)
+
+    table.set_language("zh")
+    assert table.lbl_find_status.text() == tr("zh", "find_replaced_count", count=2)
+
+    table.close_find_bar()
+    assert table.find_bar.isVisible() is False
+    assert table._find_bar_anim.state() == QAbstractAnimation.State.Stopped
+
+    monkeypatch.setattr(rt_mod, "is_os_animations_enabled", lambda: True)
+    table.open_find_bar(focus_replace=True)
+    assert table.find_bar.isVisible() is True
+    qtbot.waitUntil(
+        lambda: table._find_bar_anim.state() == QAbstractAnimation.State.Stopped,
+        timeout=2000,
+    )
+    assert table.find_bar.isVisible() is True
+    assert table.find_bar.maximumHeight() == rt_mod._QWIDGETSIZE_MAX
+
+    table.close_find_bar()
+    qtbot.waitUntil(
+        lambda: table._find_bar_anim.state() == QAbstractAnimation.State.Stopped,
+        timeout=2000,
+    )
+    assert table.find_bar.isVisible() is False
+    assert table.find_bar.maximumHeight() == rt_mod._QWIDGETSIZE_MAX
+
+
+def test_roi_canvas_renders_bgr888_smoothly_and_clears_drag_on_disable(qtbot) -> None:
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QFocusEvent
+    from PySide6.QtWidgets import QApplication
+    import muzhen.ui.roi_canvas as rc_mod
+    from muzhen.ui.roi_canvas import RoiCanvas
+
+    assert not hasattr(rc_mod, "cv2")
+
+    canvas = RoiCanvas()
+    qtbot.addWidget(canvas)
+    canvas.resize(400, 300)
+    canvas.show()
+
+    blue_bgr = np.zeros((180, 640, 3), dtype=np.uint8)
+    blue_bgr[:, :] = (255, 0, 0)
+    canvas.set_frame(blue_bgr)
+    assert canvas._frame_pixmap is not None
+    blue_px = canvas._frame_pixmap.toImage().pixelColor(10, 10)
+    assert (blue_px.red(), blue_px.green(), blue_px.blue()) == (0, 0, 255)
+
+    red_bgr = np.zeros((180, 640, 3), dtype=np.uint8)
+    red_bgr[:, :] = (0, 0, 255)
+    canvas.set_frame(red_bgr)
+    assert canvas._frame_pixmap is not None
+    red_px = canvas._frame_pixmap.toImage().pixelColor(10, 10)
+    assert (red_px.red(), red_px.green(), red_px.blue()) == (255, 0, 0)
+
+    gray_2d = np.full((180, 640), 128, dtype=np.uint8)
+    mask_3ch = np.zeros((180, 640, 3), dtype=np.uint8)
+    mask_3ch[40:80, 100:200, 1] = 255
+    canvas.set_frame(gray_2d, mask=mask_3ch)
+    assert canvas._frame_pixmap is not None and not canvas._frame_pixmap.isNull()
+    assert canvas._mask_pixmap is not None and not canvas._mask_pixmap.isNull()
+    assert canvas._mask_is_full_frame is True
+
+    mask_1ch = np.zeros((60, 120, 1), dtype=np.uint8)
+    mask_1ch[10:30, 10:50, 0] = 255
+    canvas.set_frame(blue_bgr, mask=mask_1ch)
+    assert canvas._mask_pixmap is not None and not canvas._mask_pixmap.isNull()
+    assert canvas._mask_is_full_frame is False
+
+    grabbed = canvas.grab().toImage()
+    assert not grabbed.isNull()
+    border_px = grabbed.pixelColor(200, 5)
+    assert (border_px.red(), border_px.green(), border_px.blue()) == (11, 11, 11)
+
+    drag_pt = QPoint(200, 150)
+    qtbot.mousePress(canvas, Qt.MouseButton.LeftButton, pos=drag_pt)
+    assert canvas._drag_mode is not None
+    canvas.setEnabled(False)
+    assert canvas._drag_mode is None
+
+    canvas.setEnabled(True)
+    qtbot.mousePress(canvas, Qt.MouseButton.LeftButton, pos=drag_pt)
+    assert canvas._drag_mode is not None
+    QApplication.sendEvent(canvas, QFocusEvent(QEvent.Type.FocusOut))
+    assert canvas._drag_mode is None
+
+
+def test_settings_toggle_animation_completes_synchronously_in_offscreen_mode(
+    qtbot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtCore import QAbstractAnimation, QEasingCurve, QPropertyAnimation
+    from muzhen.core.settings import AppSettingsStore
+    import muzhen.ui.main_window as mw_mod
+    from muzhen.ui.main_window import MainWindow
+
+    dwm_calls: list[str] = []
+    monkeypatch.setattr(
+        mw_mod,
+        "apply_window_backdrop",
+        lambda _hwnd, mode: (dwm_calls.append(mode), mode != "solid")[1],
+    )
+
+    window = MainWindow(
+        preset_store=PresetStore(config_dir=tmp_path / "cfg"),
+        settings_store=AppSettingsStore(tmp_path / "settings.json"),
+        auto_check_updates=False,
+        enable_discord_rpc=False,
+        language="en",
+    )
+    qtbot.addWidget(window)
+
+    window._custom_frame_enabled = True
+    assert window.set_backdrop_mode("acrylic", persist=False) is False
+    assert dwm_calls == []
+    window._custom_frame_enabled = False
+
+    window.show()
+
+    assert hasattr(window, "_settings_anim")
+    assert isinstance(window._settings_anim, QPropertyAnimation)
+    assert 150 <= window._settings_anim.duration() <= 180
+    assert window._settings_anim.easingCurve().type() == QEasingCurve.Type.OutCubic
+
+    window.btn_toggle_settings.click()
+    assert window.settings_panel.isVisible() is False
+    assert window._settings_anim.state() == QAbstractAnimation.State.Stopped
+    assert window.settings_panel.minimumWidth() == 244
+    assert window.settings_panel.maximumWidth() == 380
+
+    window.btn_toggle_settings.click()
+    assert window.settings_panel.isVisible() is True
+    assert window._settings_anim.state() == QAbstractAnimation.State.Stopped
+    assert window.settings_panel.minimumWidth() == 244
+    assert window.settings_panel.maximumWidth() == 380
+
+    monkeypatch.setattr(mw_mod, "is_os_animations_enabled", lambda: True)
+    window.btn_toggle_settings.click()
+    assert window._settings_anim.state() == QAbstractAnimation.State.Running
+
+    window.btn_toggle_settings.click()
+    qtbot.waitUntil(
+        lambda: window._settings_anim.state() == QAbstractAnimation.State.Stopped,
+        timeout=2000,
+    )
+    assert window.settings_panel.isVisible() is True
+    assert window.settings_panel.minimumWidth() == 244
+    assert window.settings_panel.maximumWidth() == 380
+    assert window._saved_settings_width >= 244
+
+    window.btn_toggle_settings.click()
+    qtbot.waitUntil(
+        lambda: window._settings_anim.state() == QAbstractAnimation.State.Stopped,
+        timeout=2000,
+    )
+    assert window.settings_panel.isVisible() is False
+    assert window.settings_panel.minimumWidth() == 244
+    assert window.settings_panel.maximumWidth() == 380
+
+    window.close()

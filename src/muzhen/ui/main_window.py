@@ -12,9 +12,12 @@ from typing import Any
 
 import numpy as np
 from PySide6.QtCore import (
+    QAbstractAnimation,
     QByteArray,
+    QEasingCurve,
     QEvent,
     QObject,
+    QPropertyAnimation,
     QRectF,
     QSize,
     Qt,
@@ -108,6 +111,7 @@ from muzhen.ui.update_dialog import UpdateDialog
 from muzhen.ui.win32_backdrop import (
     _resolve_qpa_platform,
     apply_window_backdrop,
+    is_os_animations_enabled,
     is_win11_backdrop_supported,
 )
 from muzhen.ui.worker_manager import (
@@ -451,7 +455,6 @@ class MainWindow(QMainWindow):
         self._connect_signals()
         self._install_focus_tracking()
         self._sync_language_combo()
-        self._sync_backdrop_combo()
         self._refresh_presets()
         self._retranslate_ui()
         self._update_controls_state()
@@ -611,8 +614,10 @@ class MainWindow(QMainWindow):
 
         if len(saved.splitter_sizes) == 3 and all(s > 0 for s in saved.splitter_sizes):
             self._saved_settings_width = max(244, min(380, int(saved.splitter_sizes[0])))
+            self._settings_anim_target_width = self._saved_settings_width
             self.workbench_splitter.setSizes([int(s) for s in saved.splitter_sizes])
 
+        self._settings_anim_target_visible = bool(saved.settings_visible)
         if not saved.settings_visible:
             self.btn_toggle_settings.setChecked(False)
             self.settings_panel.setVisible(False)
@@ -1245,6 +1250,14 @@ class MainWindow(QMainWindow):
         }
         self._active_panel = self.monitor_panel
 
+        self._settings_anim = QPropertyAnimation(
+            self.settings_panel, b"maximumWidth", self
+        )
+        self._settings_anim.setDuration(165)
+        self._settings_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._settings_anim_target_visible: bool = True
+        self._settings_anim_target_width: int = self._saved_settings_width
+
     def _connect_signals(self) -> None:
         self.titlebar.minimize_requested.connect(self.showMinimized)
         self.titlebar.maximize_requested.connect(self._toggle_maximize_restore)
@@ -1257,6 +1270,8 @@ class MainWindow(QMainWindow):
         self.btn_save_preset.clicked.connect(lambda: self.save_preset())
         self.btn_delete_preset.clicked.connect(self.delete_current_preset)
         self.btn_toggle_settings.toggled.connect(self._on_toggle_settings)
+        self._settings_anim.valueChanged.connect(self._on_settings_anim_value_changed)
+        self._settings_anim.finished.connect(self._on_settings_anim_finished)
         self.btn_update_available.clicked.connect(self._on_update_badge_clicked)
         self.btn_check_update.clicked.connect(lambda: self.check_for_updates_async(manual=True))
         self.btn_author_star.clicked.connect(self._on_author_star_clicked)
@@ -1346,7 +1361,7 @@ class MainWindow(QMainWindow):
             self.titlebar.set_maximize_hovered(False)
 
     def _clamp_window_to_screen(self) -> None:
-        """Clamp non-maximized window dimensions to the active screen work area."""
+        """Clamp non-maximized window size and position to the active screen work area."""
         if self.isMaximized():
             return
         screen = self.screen()
@@ -1359,6 +1374,10 @@ class MainWindow(QMainWindow):
         clamped_h = min(self.height(), avail.height())
         if clamped_w != self.width() or clamped_h != self.height():
             self.resize(clamped_w, clamped_h)
+        new_x = max(avail.left(), min(self.x(), avail.right() - clamped_w + 1))
+        new_y = max(avail.top(), min(self.y(), avail.bottom() - clamped_h + 1))
+        if new_x != self.x() or new_y != self.y():
+            self.move(new_x, new_y)
 
     def showEvent(self, event: QShowEvent) -> None:
         """Synchronize the Win32 frameless frame and DWM backdrop on first show."""
@@ -1451,13 +1470,16 @@ class MainWindow(QMainWindow):
         if persist:
             self._save_settings(backdrop_mode=normalized)
 
-        if self._custom_frame_enabled:
+        can_apply_native = self._custom_frame_enabled and (
+            self._native_frame_synced or self.isVisible()
+        )
+        if can_apply_native:
             active = bool(apply_window_backdrop(int(self.winId()), normalized))
         else:
             active = False
 
         self._translucent_active = active
-        if self._custom_frame_enabled:
+        if can_apply_native:
             if self.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground) != active:
                 self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, active)
 
@@ -1824,27 +1846,94 @@ class MainWindow(QMainWindow):
                             focus.clearFocus()
         return super().eventFilter(watched, event)
 
+    def _apply_settings_splitter_width(self, left_width: int) -> None:
+        sizes = self.workbench_splitter.sizes()
+        total = sum(sizes)
+        if total <= 0:
+            return
+        left = max(0, min(int(left_width), total))
+        rem = max(0, total - left)
+        mid = int(rem * 12 / 23)
+        right = max(0, rem - mid)
+        self.workbench_splitter.setSizes([left, mid, right])
+
+    def _on_settings_anim_value_changed(self, value: Any) -> None:
+        try:
+            width = max(0, int(round(float(value))))
+        except (TypeError, ValueError):
+            return
+        self._apply_settings_splitter_width(width)
+
+    def _on_settings_anim_finished(self) -> None:
+        if not self._settings_anim_target_visible:
+            self.settings_panel.setVisible(False)
+            self.settings_panel.setMinimumWidth(244)
+            self.settings_panel.setMaximumWidth(380)
+            return
+        self.settings_panel.setMinimumWidth(244)
+        self.settings_panel.setMaximumWidth(380)
+        self.settings_panel.setVisible(True)
+        self._apply_settings_splitter_width(self._settings_anim_target_width)
+
     def _on_toggle_settings(self, checked: bool) -> None:
+        if self._settings_anim.state() == QAbstractAnimation.State.Running:
+            self._settings_anim.stop()
+        self._settings_anim_target_visible = bool(checked)
+
         if not checked:
             sizes = self.workbench_splitter.sizes()
-            if sizes and sizes[0] > 0:
+            if (
+                sizes
+                and sizes[0] > 0
+                and self.settings_panel.minimumWidth() >= 244
+            ):
                 self._saved_settings_width = max(244, min(380, sizes[0]))
-            self.settings_panel.setVisible(False)
             if self._active_panel is self.settings_panel:
                 self._set_active_panel(self.monitor_panel)
             self._save_settings(settings_visible=False)
+            if not is_os_animations_enabled() or not self.isVisible():
+                self.settings_panel.setVisible(False)
+                self.settings_panel.setMinimumWidth(244)
+                self.settings_panel.setMaximumWidth(380)
+                return
+            start_w = (
+                max(0, int(sizes[0]))
+                if sizes and sizes[0] > 0
+                else max(0, self.settings_panel.width())
+            )
+            if start_w == 0:
+                self.settings_panel.setVisible(False)
+                self.settings_panel.setMinimumWidth(244)
+                self.settings_panel.setMaximumWidth(380)
+                return
+            self.settings_panel.setMinimumWidth(0)
+            self.settings_panel.setMaximumWidth(start_w)
+            self._settings_anim.setStartValue(start_w)
+            self._settings_anim.setEndValue(0)
+            self._settings_anim.start()
             return
 
-        self.settings_panel.setVisible(True)
-        sizes = self.workbench_splitter.sizes()
-        total = sum(sizes)
-        if total > 0:
-            left = max(244, min(380, self._saved_settings_width))
-            rem = max(0, total - left)
-            mid = int(rem * 12 / 23)
-            right = max(0, rem - mid)
-            self.workbench_splitter.setSizes([left, mid, right])
+        target_w = max(244, min(380, self._saved_settings_width))
+        self._settings_anim_target_width = target_w
         self._save_settings(settings_visible=True)
+        if not is_os_animations_enabled() or not self.isVisible():
+            self.settings_panel.setMinimumWidth(244)
+            self.settings_panel.setMaximumWidth(380)
+            self.settings_panel.setVisible(True)
+            self._apply_settings_splitter_width(target_w)
+            return
+
+        start_w = (
+            max(0, self.settings_panel.width())
+            if self.settings_panel.isVisible()
+            else 0
+        )
+        self.settings_panel.setMinimumWidth(0)
+        self.settings_panel.setMaximumWidth(start_w)
+        self.settings_panel.setVisible(True)
+        self._settings_anim.setStartValue(start_w)
+        self._settings_anim.setEndValue(target_w)
+        self._settings_anim.start()
 
     def _is_extracting(self) -> bool:
         return self._worker_manager.is_extracting()
@@ -3169,6 +3258,9 @@ class MainWindow(QMainWindow):
         if not self._confirm_discard_unsaved_edits():
             event.ignore()
             return
+        if self._settings_anim.state() == QAbstractAnimation.State.Running:
+            self._settings_anim.stop()
+            self._on_settings_anim_finished()
         if self.isVisible() and not self.isMinimized():
             layout_updates: dict[str, Any] = {
                 "window_geometry_b64": bytes(self.saveGeometry().toBase64()).decode("ascii"),
