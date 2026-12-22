@@ -21,15 +21,16 @@
 
 ## Features
 
+- **Windows 11 Native Mica / Fluent UI** with a custom frameless Snap-Layout titlebar, live **`Mica`** / **`Mica Alt`** / **`Acrylic`** / **`Solid Dark`** Appearance selector, 60fps Fluent transitions, opaque `#0B0B0B` Program Monitor contrast guard, and HiDPI thumbnails.
 - **2-stage `ch_PP-OCRv5` extraction** with DirectML GPU acceleration, automatic CPU fallback, and `Precision` / `Turbo` models.
 - **Frame-accurate timing** across CFR, NTSC (`23.976` / `29.97 fps`), and VFR videos, with OP/ED trim (`In` / `Out`) and reusable ROI presets.
-- **Built-in review workbench** with synced audio/video preview, click-to-seek subtitle table, low-confidence flagging, inline editing, and `±1` frame timing controls.
+- **Built-in review workbench** with off-main-thread synced audio/video preview, bidirectional playback-to-table highlighting, click-to-seek subtitle table, localized QA flagging, inline editing, and `±1` frame timing controls.
 - **Multi-format export** to `.ass` (Aegisub/libass-aligned), `.srt`, `.vtt`, and `.txt`.
-- **Multilingual UI** in English, Tiếng Việt, and 中文 (简体).
+- **Unified persistent settings** (`settings.json`), **Discord Rich Presence** with privacy controls (`Hide file name`, `Show GitHub button`), **in-app update checker** with release changelog dialog, and **multilingual UI** in English, Tiếng Việt, and 中文 (简体).
 
 ## Download
 
-1. Download **`Muzhen-v2.2.0-win64-portable.zip`** from [**GitHub Releases**](https://github.com/wanngxuanji/Muzhen/releases).
+1. Download **`Muzhen-v2.3.0-win64-portable.zip`** from [**GitHub Releases**](https://github.com/wanngxuanji/Muzhen/releases).
 2. Extract to any folder and run **`Muzhen.exe`**.
 
 > On first extraction (or **Test Frame**), Muzhen downloads the `ch_PP-OCRv5` ONNX models once into `./models`. Subsequent runs work offline.
@@ -48,13 +49,14 @@
 | :--- | :--- |
 | `Space` / `M` | Play / Pause · Mute / Unmute |
 | `←` / `→` (or `,` / `.`) | Step `±1` frame (`Shift` ±1s, `Ctrl` ±5s) |
+| `Home` / `End` | Seek to start / end of video |
 | `I` / `O` | Set trim `In` / `Out` |
 | `Alt+S` / `Alt+E` | Seek to cue Start / End |
 | `Ctrl+[` / `Ctrl+]` | Snap cue Start / End to playhead |
 | `Ctrl+D` | Mark flagged cue as reviewed |
-| `Ctrl+M` / `Ctrl+K` | Merge / Split subtitle rows |
-| `Ctrl+F` / `Ctrl+H` | Find / Replace |
-| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo |
+| `Ctrl+M` / `Ctrl+K` / `Delete` | Merge / Split / Delete subtitle rows |
+| `Ctrl+F` / `Ctrl+H` / `Esc` | Find / Replace / Close find bar |
+| `Ctrl+Z` / `Ctrl+Y` (`Ctrl+Shift+Z`) | Undo / Redo |
 
 ## Development
 

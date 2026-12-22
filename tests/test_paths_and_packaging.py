@@ -247,6 +247,7 @@ def test_smoke_test_verifies_rapidocr_imports_and_skips_discord_rpc(
         "pyclipper",
         "shapely",
         "colorlog",
+        "cv2",
         "PySide6.QtMultimedia",
     ):
         assert required_mod in imported_modules
@@ -313,3 +314,239 @@ def test_startup_crash_writes_crash_log_and_returns_nonzero_in_smoke_test(
     log_text = crash_log.read_text(encoding="utf-8")
     assert "Muzhen startup crash" in log_text
     assert "injected smoke startup crash" in log_text
+
+
+def test_smoke_test_verifies_cv2_and_qt_multimedia_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib
+    from types import SimpleNamespace
+    import muzhen.app as app_mod
+
+    app_mod._verify_smoke_test_runtime()
+
+    real_import_module = importlib.import_module
+
+    def missing_audio_sink_import(name: str, package: str | None = None):
+        if name == "PySide6.QtMultimedia":
+            return SimpleNamespace(QAudioFormat=object, QMediaDevices=object)
+        return real_import_module(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", missing_audio_sink_import)
+    with pytest.raises(RuntimeError, match="QAudioSink"):
+        app_mod._verify_smoke_test_runtime()
+
+    class _BadMediaDevices:
+        @staticmethod
+        def audioOutputs():
+            return "not-a-list"
+
+    def bad_audio_outputs_import(name: str, package: str | None = None):
+        if name == "PySide6.QtMultimedia":
+            return SimpleNamespace(
+                QAudioFormat=object,
+                QAudioSink=object,
+                QMediaDevices=_BadMediaDevices,
+            )
+        return real_import_module(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", bad_audio_outputs_import)
+    with pytest.raises(RuntimeError, match="audioOutputs"):
+        app_mod._verify_smoke_test_runtime()
+
+    def broken_cv2_import(name: str, package: str | None = None):
+        if name == "cv2":
+            return SimpleNamespace(imencode=lambda _ext, _img: (False, None))
+        return real_import_module(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", broken_cv2_import)
+    with pytest.raises(RuntimeError, match="cv2"):
+        app_mod._verify_smoke_test_runtime()
+
+
+def test_pyinstaller_spec_excludes_unused_engines_and_slims_bundle() -> None:
+    import ast
+
+    repo_root = Path(__file__).resolve().parent.parent
+    spec_path = repo_root / "build" / "muzhen.spec"
+    source = spec_path.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(spec_path))
+
+    excludes_has_rapidocr_unpack = False
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "excludes":
+                    assert isinstance(node.value, ast.List)
+                    for elt in node.value.elts:
+                        if (
+                            isinstance(elt, ast.Starred)
+                            and isinstance(elt.value, ast.Name)
+                            and elt.value.id == "EXCLUDED_RAPIDOCR_ENGINES"
+                        ):
+                            excludes_has_rapidocr_unpack = True
+    assert excludes_has_rapidocr_unpack
+
+    helper_ns: dict[str, object] = {"Path": Path}
+    wanted_names = {
+        "_ALLOWED_QT_TRANSLATIONS",
+        "_QT_FFMPEG_PREFIXES",
+        "_EXCLUDED_QT_DLL_PREFIXES",
+        "_EXCLUDED_QT_DLL_NAMES",
+        "_keep_onnxruntime_data",
+        "_keep_bundled_data",
+        "_keep_bundled_binary",
+    }
+    selected_nodes = [
+        node
+        for node in tree.body
+        if (isinstance(node, ast.FunctionDef) and node.name in wanted_names)
+        or (
+            isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id in wanted_names for t in node.targets)
+        )
+    ]
+    helper_module = ast.Module(body=selected_nodes, type_ignores=[])
+    ast.fix_missing_locations(helper_module)
+    exec(compile(helper_module, str(spec_path), "exec"), helper_ns)
+
+    keep_ort_data = helper_ns["_keep_onnxruntime_data"]
+    keep_data = helper_ns["_keep_bundled_data"]
+    keep_binary = helper_ns["_keep_bundled_binary"]
+    assert callable(keep_ort_data)
+    assert callable(keep_data)
+    assert callable(keep_binary)
+
+    assert not keep_ort_data(("C:/venv/onnxruntime/datasets/mul_1.onnx", "onnxruntime/datasets"))
+    assert not keep_ort_data(
+        (
+            "C:/venv/onnxruntime/tools/mobile_helpers/nnapi_supported_ops.md",
+            "onnxruntime/tools/mobile_helpers",
+        )
+    )
+    assert keep_ort_data(("C:/venv/onnxruntime/LICENSE", "onnxruntime"))
+    assert keep_ort_data(("C:/venv/onnxruntime/ThirdPartyNotices.txt", "onnxruntime"))
+
+    assert keep_data(
+        ("PySide6/translations/qtbase_en.qm", "C:/venv/PySide6/translations/qtbase_en.qm", "DATA")
+    )
+    assert keep_data(
+        ("PySide6/translations/qtbase_vi.qm", "C:/venv/PySide6/translations/qtbase_vi.qm", "DATA")
+    )
+    assert keep_data(
+        (
+            "PySide6/translations/qtbase_zh_CN.qm",
+            "C:/venv/PySide6/translations/qtbase_zh_CN.qm",
+            "DATA",
+        )
+    )
+    assert not keep_data(
+        ("PySide6/translations/qtbase_fr.qm", "C:/venv/PySide6/translations/qtbase_fr.qm", "DATA")
+    )
+    assert not keep_data(
+        (
+            "PySide6/translations/qtmultimedia_de.qm",
+            "C:/venv/PySide6/translations/qtmultimedia_de.qm",
+            "DATA",
+        )
+    )
+
+    assert keep_binary(
+        (
+            "PySide6/plugins/multimedia/windowsmediaplugin.dll",
+            "C:/venv/PySide6/plugins/multimedia/windowsmediaplugin.dll",
+            "BINARY",
+        )
+    )
+    assert not keep_binary(
+        (
+            "PySide6/plugins/multimedia/ffmpegmediaplugin.dll",
+            "C:/venv/PySide6/plugins/multimedia/ffmpegmediaplugin.dll",
+            "BINARY",
+        )
+    )
+    assert not keep_binary(
+        ("PySide6/avcodec-63.dll", "C:/venv/PySide6/avcodec-63.dll", "BINARY")
+    )
+    assert not keep_binary(
+        ("avformat-63.dll", "C:/venv/PySide6/avformat-63.dll", "BINARY")
+    )
+    assert not keep_binary(
+        ("PySide6/swscale-10.dll", "C:/venv/PySide6/swscale-10.dll", "BINARY")
+    )
+    assert keep_binary(
+        ("av.libs/avcodec-61.dll", "C:/venv/av.libs/avcodec-61.dll", "BINARY")
+    )
+    assert keep_binary(
+        ("av.libs/avformat-61.dll", "C:/venv/av.libs/avformat-61.dll", "BINARY")
+    )
+    assert keep_binary(
+        ("av.libs/swresample-5.dll", "C:/venv/av.libs/swresample-5.dll", "BINARY")
+    )
+    assert not keep_binary(
+        (
+            "cv2/opencv_videoio_ffmpeg510_64.dll",
+            "C:/venv/cv2/opencv_videoio_ffmpeg510_64.dll",
+            "BINARY",
+        )
+    )
+    assert not keep_binary(
+        ("PySide6/Qt6Quick.dll", "C:/venv/PySide6/Qt6Quick.dll", "BINARY")
+    )
+    assert not keep_binary(
+        ("PySide6/Qt6QmlModels.dll", "C:/venv/PySide6/Qt6QmlModels.dll", "BINARY")
+    )
+    assert not keep_binary(
+        ("PySide6/Qt6Pdf.dll", "C:/venv/PySide6/Qt6Pdf.dll", "BINARY")
+    )
+    assert not keep_binary(
+        (
+            "PySide6/plugins/imageformats/qpdf.dll",
+            "C:/venv/PySide6/plugins/imageformats/qpdf.dll",
+            "BINARY",
+        )
+    )
+    assert not keep_binary(
+        (
+            "PySide6/Qt6VirtualKeyboard.dll",
+            "C:/venv/PySide6/Qt6VirtualKeyboard.dll",
+            "BINARY",
+        )
+    )
+    assert not keep_binary(
+        (
+            "PySide6/plugins/platforminputcontexts/qtvirtualkeyboardplugin.dll",
+            "C:/venv/PySide6/plugins/platforminputcontexts/qtvirtualkeyboardplugin.dll",
+            "BINARY",
+        )
+    )
+    assert keep_binary(
+        ("PySide6/Qt6Core.dll", "C:/venv/PySide6/Qt6Core.dll", "BINARY")
+    )
+    assert keep_binary(
+        ("PySide6/Qt6Multimedia.dll", "C:/venv/PySide6/Qt6Multimedia.dll", "BINARY")
+    )
+
+
+def test_core_package_exports_modern_symbols_without_legacy_segmenter() -> None:
+    import importlib
+    import muzhen.core as core_pkg
+
+    assert not hasattr(core_pkg, "segment_roi_frames")
+    assert "segment_roi_frames" not in core_pkg.__all__
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("muzhen.core.segmenter")
+
+    for symbol in (
+        "AppSettings",
+        "AppSettingsStore",
+        "write_bytes_atomic",
+        "write_text_atomic",
+        "extract_subtitles_deep",
+        "find_confusable_ascii_in_cjk",
+        "find_suspicious_chars",
+        "format_flag_reason",
+    ):
+        assert symbol in core_pkg.__all__
+        assert hasattr(core_pkg, symbol)
+    assert core_pkg.__all__ == sorted(core_pkg.__all__)

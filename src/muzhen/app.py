@@ -22,6 +22,7 @@ _SMOKE_TEST_REQUIRED_MODULES: tuple[str, ...] = (
     "pyclipper",
     "shapely",
     "colorlog",
+    "cv2",
     "PySide6.QtMultimedia",
 )
 _SMOKE_TEST_RAPIDOCR_CONFIGS: tuple[str, ...] = (
@@ -32,10 +33,16 @@ _SMOKE_TEST_RAPIDOCR_CONFIGS: tuple[str, ...] = (
 
 def _verify_smoke_test_runtime() -> None:
     rapidocr_mod = None
+    cv2_mod = None
+    qt_multimedia_mod = None
     for mod_name in _SMOKE_TEST_REQUIRED_MODULES:
         mod = importlib.import_module(mod_name)
         if mod_name == "rapidocr":
             rapidocr_mod = mod
+        elif mod_name == "cv2":
+            cv2_mod = mod
+        elif mod_name == "PySide6.QtMultimedia":
+            qt_multimedia_mod = mod
     rapidocr_file = getattr(rapidocr_mod, "__file__", None)
     if not isinstance(rapidocr_file, str) or not rapidocr_file.strip():
         raise RuntimeError("RapidOCR module path (__file__) could not be resolved")
@@ -44,6 +51,23 @@ def _verify_smoke_test_runtime() -> None:
         cfg_path = rapidocr_dir / cfg_name
         if not cfg_path.is_file():
             raise RuntimeError(f"RapidOCR config file not found: {cfg_path}")
+
+    np_mod = importlib.import_module("numpy")
+    probe_img = np_mod.zeros((4, 4, 3), dtype=np_mod.uint8)
+    ok, encoded = cv2_mod.imencode(".png", probe_img)
+    if not ok or encoded is None or len(encoded) == 0:
+        raise RuntimeError("cv2.imencode('.png', ...) failed in smoke-test runtime")
+    if hasattr(cv2_mod, "resize"):
+        resized = cv2_mod.resize(probe_img, (8, 8))
+        if tuple(getattr(resized, "shape", ()))[:2] != (8, 8):
+            raise RuntimeError("cv2.resize() produced unexpected output shape in smoke-test runtime")
+
+    for attr_name in ("QAudioFormat", "QAudioSink", "QMediaDevices"):
+        if not hasattr(qt_multimedia_mod, attr_name):
+            raise RuntimeError(f"PySide6.QtMultimedia missing required symbol: {attr_name}")
+    audio_outputs = qt_multimedia_mod.QMediaDevices.audioOutputs()
+    if not isinstance(audio_outputs, list):
+        raise RuntimeError("QMediaDevices.audioOutputs() did not return a list")
 
 
 def _crash_log_path() -> Path:

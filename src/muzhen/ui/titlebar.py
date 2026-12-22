@@ -31,6 +31,7 @@ RESIZE_BORDER_PX = 6
 
 WM_NCCALCSIZE = 0x0083
 WM_NCHITTEST = 0x0084
+WM_NCPAINT = 0x0085
 WM_NCLBUTTONDOWN = 0x00A1
 WM_NCLBUTTONUP = 0x00A2
 WM_NCLBUTTONDBLCLK = 0x00A3
@@ -361,9 +362,9 @@ class FluentTitleBar(QWidget):
         self.version_badge = QLabel(f"V{version}")
         self.version_badge.setObjectName("titleBarVersionBadge")
 
-        left_cluster.addWidget(self.icon_label)
-        left_cluster.addWidget(self.title_label)
-        left_cluster.addWidget(self.version_badge)
+        left_cluster.addWidget(self.icon_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        left_cluster.addWidget(self.title_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        left_cluster.addWidget(self.version_badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
         root_layout.addLayout(left_cluster)
         root_layout.addStretch(1)
@@ -559,6 +560,9 @@ def handle_win32_frameless_native_event(
     hwnd = int(msg.hWnd) if msg.hWnd else int(window.winId())
     if hwnd <= 0:
         return None
+
+    if msg_id == WM_NCPAINT:
+        return (True, 0)
 
     if msg_id == WM_NCCALCSIZE:
         if int(msg.wParam) != 0 and int(msg.lParam) != 0:
@@ -782,6 +786,7 @@ __all__ = [
     "TITLEBAR_HEIGHT",
     "WM_NCCALCSIZE",
     "WM_NCHITTEST",
+    "WM_NCPAINT",
     "WM_NCLBUTTONDBLCLK",
     "WM_NCLBUTTONDOWN",
     "WM_NCLBUTTONUP",

@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-22
+
+### Added
+- **Windows 11 Native Mica / Acrylic Backdrop (`win32_backdrop.py`, `UI-1`)**: Pure-`ctypes` `dwmapi.dll` integration applying `DWMWA_USE_IMMERSIVE_DARK_MODE`, `DWMWA_WINDOW_CORNER_PREFERENCE` (`DWMWCP_ROUND`), `DwmExtendFrameIntoClientArea`, and `DWMWA_SYSTEMBACKDROP_TYPE` (`Mica`, `Mica Alt`, `Acrylic`, `Solid Dark`) with automatic opaque fallback on Windows 10, disabled OS transparency, RDP, and headless offscreen mode.
+- **Custom Frameless Fluent Titlebar & Win11 Snap Layouts (`titlebar.py`, `UI-2`)**: `32px` translucent titlebar with icon, `Muzhen` title, `V2.3.0` version badge, Fluent caption buttons, and native `WM_NCCALCSIZE` / `WM_NCHITTEST` handling (`HTCAPTION`, `HTMAXBUTTON` Snap Layouts, maximized monitor work-area insets).
+- **Live Appearance Selector & Fluent Dark Mica Theme (`UI-3`, `UI-6`)**: Smoked-glass Fluent panels over Mica (`pt`-based typography, `1px` specular borders, cached SVG vector icons in `icons.py`) with live `Mica` / `Mica Alt` / `Acrylic` / `Solid Dark` switching in Settings while locking `RoiCanvas` and ROI thumbnails to 100% opaque `#0B0B0B`.
+- **60fps Fluent Transitions & Smooth Subtitle Table (`UI-4`, `UI-5`)**: `QPropertyAnimation` (`OutCubic`) Settings sidebar and Find/Replace bar transitions (auto-disabled under reduced motion / offscreen), `ScrollPerPixel`, custom `_FluentSubtitleDelegate` with crisp amber left-accent indicators on flagged rows, and HiDPI `devicePixelRatioF()` thumbnail scaling.
+- **Unified Persistent Settings (`AppSettingsStore`, `REF-1`)**: Coalesced atomic `settings.json` persistence covering window geometry, splitter sizes, sidebar visibility, Appearance backdrop, render provider, OCR model, confidence threshold, export formats, output folder mode, mute state, language, update skips, and Discord RPC preferences, with seamless migration from legacy `update_prefs.json`.
+- **Off-Main-Thread Preview Playback & Bidirectional Sync (`REF-2`)**: Dedicated `PlaybackController` background frame prefetch / async step-back worker with monotonic generation tokens, automatic video-FPS timer fallback on audio drop, debounced keyboard row-seek, and non-reentrant `ReviewTable.highlight_row_for_pts_ms()` highlighting during playback.
+- **Localized QA Flag Reasons (`REF-3`)**: Structured `format_flag_reason()` reasons (`Low confidence`, `Suspicious chars`, `Confusable ASCII`) localized live across **EN / VI / ZH** via `i18n.localize_flag_reason()`.
+
+### Changed
+- **Modular Core & UI Architecture (`REF-4`)**: Split `deep_extractor.py` into `span_detector.py` (Stage 1) and `span_voter.py` (Stage 2) behind a backward-compatible facade; extracted `playback_controller.py`, `worker_manager.py`, `update_dialog.py`, and shared atomic file helpers (`fs_utils.py`); upgraded `RoiCanvas` to zero-copy `QImage.Format_BGR888` with `SmoothPixmapTransform` and 4-rect scrim painting; relaxed compact button sizing for Vietnamese labels and cleared stale `test_result_label` on seek/step.
+- **Slim Portable PyInstaller Bundle & Hardened Smoke Test (`CI-4`)**: Excluded unused RapidOCR inference engines (`mnn`, `openvino`, `paddle`, `pytorch`, `tensorrt`), `onnxruntime` datasets/mobile helpers, unused Qt `.qm` translations (retaining EN/VI/ZH-CN), duplicate Qt FFmpeg DLLs (`ffmpegmediaplugin.dll` + Qt-private `av*`/`sw*` DLLs while preserving `av.libs/` and `windowsmediaplugin.dll`), `opencv_videoio_ffmpeg*.dll`, and unneeded Qt Quick/QML/PDF/VirtualKeyboard binaries; extended `--smoke-test` to verify `cv2` image ops (`imencode`/`resize`) and `PySide6.QtMultimedia` (`QAudioFormat`, `QAudioSink`, `QMediaDevices.audioOutputs()`).
+
+### Removed
+- Removed deprecated legacy v1 hardsub segmenter (`src/muzhen/core/segmenter.py`, `tests/test_segmenter.py`, and `segment_roi_frames` export from `muzhen.core`) and cleaned unused `sys` import in `src/muzhen/__main__.py`.
+
 ## [2.2.1] - 2026-12-21
 
 ### Fixed

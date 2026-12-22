@@ -874,3 +874,42 @@ def test_main_window_deactivate_clears_max_hover_and_native_event_dispatches(
         window.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
         apply_studio_theme(app, translucent=False)
         window.close()
+
+
+def test_handle_win32_frameless_native_event_suppresses_wm_ncpaint_ghost_chrome(
+    qtbot,
+) -> None:
+    from muzhen.ui.titlebar import WM_NCPAINT
+
+    host = QMainWindow()
+    qtbot.addWidget(host)
+    titlebar = FluentTitleBar(version=__version__, parent=host)
+    host.setMenuWidget(titlebar)
+    host.resize(900, 600)
+    host.show()
+
+    fake_user32 = _FakeUser32(
+        window_rect=(100, 50, 1000, 650),
+        work_rect=(0, 0, 1920, 1032),
+        monitor_rect=(0, 0, 1920, 1080),
+        zoomed=False,
+    )
+    ncpaint_msg = wintypes.MSG()
+    ncpaint_msg.hWnd = 0x12345
+    ncpaint_msg.message = WM_NCPAINT
+    ncpaint_msg.wParam = 1
+    ncpaint_msg.lParam = 0
+
+    assert WM_NCPAINT == 0x0085
+    assert (
+        handle_win32_frameless_native_event(
+            host,
+            titlebar,
+            b"windows_generic_MSG",
+            ctypes.addressof(ncpaint_msg),
+            toggle_maximize_cb=lambda: None,
+            user32=fake_user32,
+            platform="win32",
+        )
+        == (True, 0)
+    )

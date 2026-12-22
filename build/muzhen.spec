@@ -15,6 +15,81 @@ EXCLUDED_RAPIDOCR_ENGINES = (
     "rapidocr.inference_engine.pytorch",
     "rapidocr.inference_engine.tensorrt",
 )
+_ALLOWED_QT_TRANSLATIONS = frozenset(
+    {
+        "qtbase_en.qm",
+        "qtbase_vi.qm",
+        "qtbase_zh_cn.qm",
+    }
+)
+_QT_FFMPEG_PREFIXES = (
+    "avcodec-",
+    "avformat-",
+    "avutil-",
+    "swscale-",
+    "swresample-",
+)
+_EXCLUDED_QT_DLL_PREFIXES = (
+    "qt6quick",
+    "qt6qml",
+    "qt6pdf",
+    "qt6virtualkeyboard",
+)
+_EXCLUDED_QT_DLL_NAMES = frozenset(
+    {
+        "qpdf.dll",
+        "qtvirtualkeyboardplugin.dll",
+    }
+)
+
+
+def _keep_onnxruntime_data(item):
+    src_parts = tuple(part.lower() for part in Path(str(item[0]).replace("\\", "/")).parts)
+    dst_parts = tuple(part.lower() for part in Path(str(item[1]).replace("\\", "/")).parts)
+    excluded = {"datasets", "mobile_helpers"}
+    return not any(part in excluded for part in src_parts) and not any(
+        part in excluded for part in dst_parts
+    )
+
+
+def _keep_bundled_data(entry):
+    dest_norm = str(entry[0]).replace("\\", "/").lower()
+    src_norm = str(entry[1]).replace("\\", "/").lower()
+    dest_parts = Path(dest_norm).parts
+    src_parts = Path(src_norm).parts
+    name = Path(dest_norm).name
+    in_qt_translations = (
+        "pyside6" in dest_parts and "translations" in dest_parts
+    ) or ("pyside6" in src_parts and "translations" in src_parts)
+    if in_qt_translations and name.endswith(".qm"):
+        return name in _ALLOWED_QT_TRANSLATIONS
+    return True
+
+
+def _keep_bundled_binary(entry):
+    dest_norm = str(entry[0]).replace("\\", "/").lower()
+    src_norm = str(entry[1]).replace("\\", "/").lower()
+    dest_parts = Path(dest_norm).parts
+    src_parts = Path(src_norm).parts
+    name = Path(dest_norm).name
+    if "av.libs" in dest_parts or "av.libs" in src_parts:
+        return True
+    if name.startswith("opencv_videoio_ffmpeg") and name.endswith(".dll"):
+        return False
+    in_pyside6 = "pyside6" in dest_parts or "pyside6" in src_parts
+    if in_pyside6:
+        if name == "windowsmediaplugin.dll":
+            return True
+        if name == "ffmpegmediaplugin.dll":
+            return False
+        if name.endswith(".dll") and name.startswith(_QT_FFMPEG_PREFIXES):
+            return False
+        if name in _EXCLUDED_QT_DLL_NAMES:
+            return False
+        if name.endswith(".dll") and name.startswith(_EXCLUDED_QT_DLL_PREFIXES):
+            return False
+    return True
+
 
 rapidocr_datas = [
     item
@@ -23,10 +98,14 @@ rapidocr_datas = [
     and "pytorch" not in Path(item[0]).parts
 ]
 
+onnxruntime_datas = [
+    item for item in collect_data_files("onnxruntime") if _keep_onnxruntime_data(item)
+]
+
 datas = [
     (str(ROOT / "src" / "muzhen" / "ui" / "assets"), "muzhen/ui/assets"),
     *rapidocr_datas,
-    *collect_data_files("onnxruntime"),
+    *onnxruntime_datas,
 ]
 
 av_binaries = list(collect_dynamic_libs("av"))
@@ -78,6 +157,7 @@ hiddenimports = sorted(
 )
 
 excludes = [
+    *EXCLUDED_RAPIDOCR_ENGINES,
     "PySide6.QtWebEngineCore",
     "PySide6.QtWebEngineWidgets",
     "PySide6.QtWebEngineQuick",
@@ -131,6 +211,9 @@ a = Analysis(
     noarchive=False,
     optimize=0,
 )
+
+a.datas = [entry for entry in a.datas if _keep_bundled_data(entry)]
+a.binaries = [entry for entry in a.binaries if _keep_bundled_binary(entry)]
 
 pyz = PYZ(a.pure)
 
