@@ -86,6 +86,7 @@ from muzhen.core.ocr_engine import OcrEngine
 from muzhen.core.pipeline import ExtractionPipeline
 from muzhen.core.presets import PresetStore, RoiPreset
 from muzhen.core.settings import VALID_BACKDROP_MODES, AppSettingsStore
+from muzhen.core.sound_notify import CompletionSoundPlayer
 from muzhen.core.updater import GITHUB_REPO, UpdateInfo, UpdatePrefsStore, check_for_updates
 from muzhen.core.video_reader import VideoMetadata, VideoReader
 from muzhen.exporters import (
@@ -338,6 +339,7 @@ class MainWindow(QMainWindow):
         delete_preset_confirm_fn: Callable[[str], bool] | None = None,
         enable_discord_rpc: bool = True,
         settings_store: AppSettingsStore | None = None,
+        completion_sound_fn: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__(parent)
         self._enable_discord_rpc: bool = bool(enable_discord_rpc)
@@ -363,6 +365,13 @@ class MainWindow(QMainWindow):
             if open_url_fn is not None
             else (lambda url: QDesktopServices.openUrl(QUrl(url)))
         )
+        self._sound_notifier = CompletionSoundPlayer(self)
+        self._completion_sound_fn: Callable[[], bool] = (
+            completion_sound_fn
+            if completion_sound_fn is not None
+            else self._sound_notifier.play
+        )
+        self._completion_sound_enabled: bool = True
 
         raw_lang_pref = language if language is not None else self._update_prefs.get_language()
         normalized_pref = raw_lang_pref.strip().lower() if isinstance(raw_lang_pref, str) else "auto"
@@ -603,6 +612,8 @@ class MainWindow(QMainWindow):
 
         self.btn_mute.setChecked(bool(saved.muted))
         self._audio_player.set_muted(bool(saved.muted))
+        self._completion_sound_enabled = bool(saved.completion_sound_enabled)
+        self.chk_completion_sound.setChecked(self._completion_sound_enabled)
 
         if saved.window_geometry_b64:
             try:
@@ -881,6 +892,24 @@ class MainWindow(QMainWindow):
         appearance_row.addWidget(self.lbl_appearance)
         appearance_row.addWidget(self.backdrop_combo, 1)
         body_layout.addLayout(appearance_row)
+
+        sound_row = QHBoxLayout()
+        sound_row.setContentsMargins(2, 0, 0, 0)
+        sound_row.setSpacing(4)
+        self.chk_completion_sound = QCheckBox(tr(self._lang, "completion_sound"))
+        self.chk_completion_sound.setChecked(self._completion_sound_enabled)
+        self.chk_completion_sound.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.chk_completion_sound.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_test_sound = QPushButton()
+        self.btn_test_sound.setProperty("variant", "tool")
+        self.btn_test_sound.setIcon(make_icon("volume", size=13))
+        self.btn_test_sound.setIconSize(QSize(13, 13))
+        self.btn_test_sound.setFixedSize(24, 24)
+        self.btn_test_sound.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_test_sound.setCursor(Qt.CursorShape.PointingHandCursor)
+        sound_row.addWidget(self.chk_completion_sound, 1)
+        sound_row.addWidget(self.btn_test_sound)
+        body_layout.addLayout(sound_row)
 
         body_layout.addWidget(_make_divider())
 
@@ -1277,6 +1306,8 @@ class MainWindow(QMainWindow):
         self.btn_author_star.clicked.connect(self._on_author_star_clicked)
         self.language_combo.currentIndexChanged.connect(self._on_language_combo_changed)
         self.backdrop_combo.currentIndexChanged.connect(self._on_backdrop_combo_changed)
+        self.chk_completion_sound.toggled.connect(self._on_completion_sound_toggled)
+        self.btn_test_sound.clicked.connect(self._on_test_completion_sound)
         self.btn_rpc_on.toggled.connect(self._on_discord_rpc_settings_changed)
         self.chk_rpc_hide_filename.toggled.connect(self._on_discord_rpc_settings_changed)
         self.chk_rpc_show_github.toggled.connect(self._on_discord_rpc_settings_changed)
@@ -1565,6 +1596,13 @@ class MainWindow(QMainWindow):
     def _on_author_star_clicked(self) -> None:
         self._open_url_fn(GITHUB_REPO_URL)
 
+    def _on_completion_sound_toggled(self, checked: bool) -> None:
+        self._completion_sound_enabled = bool(checked)
+        self._save_settings(completion_sound_enabled=self._completion_sound_enabled)
+
+    def _on_test_completion_sound(self) -> None:
+        self._completion_sound_fn()
+
     def _on_discord_rpc_settings_changed(self, _checked: bool = False) -> None:
         enabled = self.btn_rpc_on.isChecked()
         hide_filename = self.chk_rpc_hide_filename.isChecked()
@@ -1702,6 +1740,10 @@ class MainWindow(QMainWindow):
                     self.backdrop_combo.setItemText(idx, tr(lang, backdrop_keys[code]))
         finally:
             self.backdrop_combo.blockSignals(False)
+
+        self.chk_completion_sound.setText(tr(lang, "completion_sound"))
+        self.chk_completion_sound.setToolTip(tr(lang, "completion_sound_tip"))
+        self.btn_test_sound.setToolTip(tr(lang, "completion_sound_test_tip"))
 
         self.lbl_discord_rpc.setText(tr(lang, "discord_rpc"))
         self.btn_rpc_on.setText(tr(lang, "rpc_on"))
@@ -2999,6 +3041,8 @@ class MainWindow(QMainWindow):
         )
         self._update_controls_state()
         self._publish_discord_presence(mode="reviewing", urgent=True)
+        if self._completion_sound_enabled:
+            self._completion_sound_fn()
 
     @Slot()
     def _on_worker_cancelled(self) -> None:
@@ -3304,6 +3348,7 @@ class MainWindow(QMainWindow):
         if self._update_startup_timer.isActive():
             self._update_startup_timer.stop()
         self._worker_manager.shutdown_all()
+        self._sound_notifier.stop()
         self._close_preview_reader()
         self._clear_session_results()
         self._current_frame_bgr = None

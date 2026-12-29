@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.3.1] - 2026-12-29
 
+### Added
+- **Extraction Completion Chime (`sound_notify.py`)**: Synthesized three-note warm marimba completion chime played asynchronously via `PySide6.QtMultimedia.QAudioSink` when extraction finishes successfully, with a persistent Settings toggle and preview button (`EN`/`VI`/`ZH`).
+
 ### Fixed
 - **High-Recall Stage 1 Aspect-Preserving 4D Detection (`ocr_engine.py`, `span_detector.py`)**: Replaced non-uniform vertical ROI stretching in `_detect_native_4d_batch()` (which distorted `512×77` 480p ROIs to `512×96` and caused `PP-OCRv5_mobile_det` to drop short 1–5 char cues) with uniform 1:1 aspect-preserving scaling (`_prepare_det_4d_roi`) + `cv2.BORDER_REPLICATE` multiple-of-32 padding, exact un-padded coordinate mapping, and a more sensitive Stage 1 threshold (`_DET_MOBILE_BOX_THRESH = 0.35`).
 - **Stroke-Persistence Gap Rescue (`span_detector.py`, `ocr_engine.py`, `pipeline.py`)**: Added a lightweight stationary-stroke fallback during Stage 1 gaps (`fg_ratio >= 0.0025` & consecutive `mask_iou >= 0.40` scaled by `frame_h`) that verifies suspicious missed frames via `OcrEngine.detect_rescue_batch()` (Server Det 4D batch in `Precision` mode, secondary 128px Mobile Det in `Turbo` mode), lifting multi-episode Recall from `95.67%` to `100.00%` (`208/208` across 8 diverse 480p & 1080p episodes).

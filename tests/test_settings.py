@@ -48,6 +48,7 @@ def test_app_settings_store_migrates_legacy_update_prefs_json(tmp_path: Path) ->
     assert loaded.discord_rpc_show_github_button is False
     assert loaded.backdrop_mode == "mica"
     assert loaded.muted is False
+    assert loaded.completion_sound_enabled is True
     assert store.is_version_skipped("2.2.0") is True
     assert store.is_version_skipped("V2.2.0") is True
     assert store.is_version_skipped("v2.3.0") is False
@@ -179,6 +180,7 @@ def test_app_settings_store_validates_and_clamps_invalid_values(tmp_path: Path) 
                 "output_mode": "invalid",
                 "custom_output_dir": 123,
                 "muted": "true",
+                "completion_sound_enabled": "no",
                 "backdrop_mode": "glass",
                 "window_geometry_b64": 999,
                 "splitter_sizes": [260, -10, 0, "x", True, False, 440],
@@ -201,6 +203,7 @@ def test_app_settings_store_validates_and_clamps_invalid_values(tmp_path: Path) 
     assert loaded.output_mode == "same"
     assert loaded.custom_output_dir == ""
     assert loaded.muted is False
+    assert loaded.completion_sound_enabled is True
     assert loaded.backdrop_mode == "mica"
     assert loaded.window_geometry_b64 == ""
     assert loaded.splitter_sizes == [260, 440]
@@ -230,6 +233,7 @@ def test_app_settings_store_validates_and_clamps_invalid_values(tmp_path: Path) 
         language="  ZH ",
         splitter_sizes=[260, -10, "x", True, 440],
         settings_visible=False,
+        completion_sound_enabled=False,
     )
     assert normalized.backdrop_mode == "mica_alt"
     assert normalized.ocr_model == "fast"
@@ -240,6 +244,7 @@ def test_app_settings_store_validates_and_clamps_invalid_values(tmp_path: Path) 
     assert normalized.language == "zh"
     assert normalized.splitter_sizes == [260, 440]
     assert normalized.settings_visible is False
+    assert normalized.completion_sound_enabled is False
 
     assert store.update(backdrop_mode="glass").backdrop_mode == "mica"
     assert store.update(ocr_model="bad").ocr_model == "accurate"

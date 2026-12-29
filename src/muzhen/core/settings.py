@@ -41,6 +41,7 @@ class AppSettings:
     output_mode: str = "same"
     custom_output_dir: str = ""
     muted: bool = False
+    completion_sound_enabled: bool = True
     backdrop_mode: str = "mica"
     window_geometry_b64: str = ""
     splitter_sizes: list[int] = field(default_factory=list)
@@ -136,6 +137,7 @@ def _normalize_field_for_storage(key: str, value: Any) -> Any:
         "discord_rpc_hide_filename",
         "discord_rpc_show_github_button",
         "settings_visible",
+        "completion_sound_enabled",
     ):
         return _sanitize_bool(value, True)
     if key == "muted":
@@ -178,6 +180,9 @@ def _sanitize_settings_dict(raw: dict[str, Any]) -> AppSettings:
         output_mode=_sanitize_enum(raw.get("output_mode"), VALID_OUTPUT_MODES, "same"),
         custom_output_dir=_sanitize_str(raw.get("custom_output_dir")),
         muted=_sanitize_bool(raw.get("muted"), False),
+        completion_sound_enabled=_sanitize_bool(
+            raw.get("completion_sound_enabled"), True
+        ),
         backdrop_mode=_sanitize_enum(raw.get("backdrop_mode"), VALID_BACKDROP_MODES, "mica"),
         window_geometry_b64=_sanitize_str(raw.get("window_geometry_b64")),
         splitter_sizes=_sanitize_splitter_sizes(raw.get("splitter_sizes")),

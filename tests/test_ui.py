@@ -5248,3 +5248,85 @@ def test_main_window_paint_event_clears_translucent_backing_store_without_trails
     finally:
         app.setProperty("_muzhen_translucent_qss", prev_prop)
         app.setStyleSheet(prev_qss)
+
+
+def test_completion_sound_plays_on_extraction_finish_respects_toggle_and_preview_button(
+    qtbot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from PySide6.QtWidgets import QMessageBox
+    from muzhen.core.settings import AppSettingsStore
+    from muzhen.ui.main_window import MainWindow
+
+    settings_store = AppSettingsStore(tmp_path / "cfg" / "settings.json")
+    played: list[str] = []
+
+    def _spy_sound() -> bool:
+        played.append("chime")
+        return True
+
+    window = MainWindow(
+        preset_store=PresetStore(config_dir=tmp_path / "cfg"),
+        settings_store=settings_store,
+        unsaved_confirm_fn=lambda: True,
+        auto_check_updates=False,
+        enable_discord_rpc=False,
+        language="en",
+        completion_sound_fn=_spy_sound,
+    )
+    qtbot.addWidget(window)
+    assert window.chk_completion_sound.isChecked() is True
+    assert window.btn_test_sound.isEnabled() is True
+
+    fake_result = ExtractResult(
+        video_path=tmp_path / "ep01.mp4",
+        width=640,
+        height=360,
+        duration_ms=1000,
+        elapsed_sec=0.5,
+        events=[
+            SubtitleEvent(
+                index=1,
+                start_ms=100,
+                end_ms=900,
+                text="你好",
+                confidence=0.99,
+                flagged=False,
+                thumbnail_png=_make_png_bytes(),
+            )
+        ],
+        frame_pts_ms=[0, 100, 900],
+    )
+    window._worker_manager.extraction_finished.emit(fake_result)
+    assert len(played) == 1
+
+    window._worker_manager.extraction_cancelled.emit()
+    assert len(played) == 1
+
+    monkeypatch.setattr(QMessageBox, "critical", staticmethod(lambda *a, **kw: None))
+    window._worker_manager.extraction_failed.emit("boom")
+    assert len(played) == 1
+
+    window.chk_completion_sound.setChecked(False)
+    assert settings_store.load().completion_sound_enabled is False
+
+    window._worker_manager.extraction_finished.emit(fake_result)
+    assert len(played) == 1
+
+    window.btn_test_sound.click()
+    assert len(played) == 2
+
+    window.close()
+
+    reopened = MainWindow(
+        preset_store=PresetStore(config_dir=tmp_path / "cfg"),
+        settings_store=settings_store,
+        auto_check_updates=False,
+        enable_discord_rpc=False,
+        language="vi",
+        completion_sound_fn=_spy_sound,
+    )
+    qtbot.addWidget(reopened)
+    assert reopened.chk_completion_sound.isChecked() is False
+    assert reopened.chk_completion_sound.text() == "Âm báo hoàn tất"
+    reopened.close()
+
