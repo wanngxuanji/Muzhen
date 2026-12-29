@@ -320,14 +320,14 @@ def test_det_mobile_params_and_batch_size(monkeypatch):
     from muzhen.core.ocr_engine import _build_det_mobile_params
 
     cpu_params = _build_det_mobile_params(use_dml=False)
-    assert cpu_params["Det.box_thresh"] == pytest.approx(0.55)
+    assert cpu_params["Det.box_thresh"] == pytest.approx(0.35)
     assert cpu_params["Det.thresh"] == pytest.approx(0.30)
     assert cpu_params["Det.use_dilation"] is True
     assert cpu_params["Det.score_mode"] == "fast"
     assert "EngineConfig.onnxruntime.use_dml" not in cpu_params
 
     dml_params = _build_det_mobile_params(use_dml=True)
-    assert dml_params["Det.box_thresh"] == pytest.approx(0.55)
+    assert dml_params["Det.box_thresh"] == pytest.approx(0.35)
     assert dml_params["Det.thresh"] == pytest.approx(0.30)
     assert dml_params["Det.use_dilation"] is True
     assert dml_params["Det.score_mode"] == "fast"
@@ -1200,4 +1200,110 @@ def test_episode22_480p_recovers_leading_yi_and_avoids_edge_hallucinations():
             raw_text, conf = engine.recognize_roi(roi_bgr)
             assert normalize_cjk_text(raw_text) == expected_text
             assert conf >= 0.90
+
+
+def test_prepare_det_4d_roi_preserves_aspect_ratio_with_replicate_padding_and_exact_unpad():
+    from muzhen.core.ocr_engine import (
+        _polys_to_normalized_boxes_padded,
+        _prepare_det_4d_roi,
+    )
+
+    roi_480p = _make_bgr(77, 512, color=(40, 90, 140))
+    padded, cw, ch, pad_top, pad_left = _prepare_det_4d_roi(roi_480p, min_h=96, max_w=640)
+    assert padded.shape == (96, 640, 3)
+    assert ch == 96
+    assert cw == 638
+    assert pad_top == 0
+    assert pad_left == 1
+    assert abs((cw / ch) - (512 / 77)) < 0.03
+    assert tuple(int(v) for v in padded[0, 0]) == (40, 90, 140)
+    assert tuple(int(v) for v in padded[0, -1]) == (40, 90, 140)
+
+    roi_1080p_wide = _make_bgr(90, 1920, color=(20, 30, 40))
+    padded_w, cw_w, ch_w, pt_w, pl_w = _prepare_det_4d_roi(roi_1080p_wide, min_h=96, max_w=640)
+    assert padded_w.shape == (64, 640, 3)
+    assert cw_w == 640
+    assert ch_w == 30
+    assert pt_w == 17
+    assert pl_w == 0
+    assert tuple(int(v) for v in padded_w[0, 10]) == (20, 30, 40)
+
+    poly_in_padded = np.array(
+        [[[101.0, 24.0], [320.0, 24.0], [320.0, 72.0], [101.0, 72.0]]],
+        dtype=np.float32,
+    )
+    norm_boxes = _polys_to_normalized_boxes_padded(poly_in_padded, cw, ch, pad_top, pad_left)
+    assert len(norm_boxes) == 1
+    nx1, ny1, nx2, ny2 = norm_boxes[0]
+    assert nx1 == pytest.approx(100.0 / 638.0)
+    assert nx2 == pytest.approx(319.0 / 638.0)
+    assert ny1 == pytest.approx(24.0 / 96.0)
+    assert ny2 == pytest.approx(72.0 / 96.0)
+
+
+def test_detect_rescue_batch_uses_server_det_in_accurate_and_secondary_mobile_in_fast(
+    monkeypatch,
+):
+    import rapidocr
+
+    det_calls: list[tuple[str, tuple[int, ...], float]] = []
+
+    class _FakePostprocess:
+        def __init__(self, bt: float) -> None:
+            self.box_thresh = bt
+
+        def __call__(self, _pred, shape):
+            rh, rw = shape
+            poly = np.array(
+                [[[rw * 0.2, rh * 0.2], [rw * 0.8, rh * 0.2], [rw * 0.8, rh * 0.8], [rw * 0.2, rh * 0.8]]],
+                dtype=np.float32,
+            )
+            return poly, [0.88]
+
+    class _FakeDetModel:
+        def __init__(self, tag: str, bt: float) -> None:
+            self.tag = tag
+            self.mean = [0.5, 0.5, 0.5]
+            self.std = [0.5, 0.5, 0.5]
+            self.postprocess_op = _FakePostprocess(bt)
+
+        def session(self, tensor: np.ndarray) -> np.ndarray:
+            det_calls.append((self.tag, tuple(tensor.shape), float(self.postprocess_op.box_thresh)))
+            n, _c, h, w = tensor.shape
+            return np.ones((n, 1, h, w), dtype=np.float32)
+
+    class _FakeRapidOCR:
+        def __init__(self, params=None) -> None:
+            params = params or {}
+            is_det_only = not bool(params.get("Global.use_rec", True))
+            tag = "mobile_det" if is_det_only else "server_det"
+            bt = float(params.get("Det.box_thresh", 0.50))
+            self.text_det = _FakeDetModel(tag, bt)
+
+        def _load_det_model(self):
+            return self.text_det
+
+        def _load_rec_model(self):
+            return object()
+
+    monkeypatch.setattr(rapidocr, "RapidOCR", _FakeRapidOCR)
+
+    acc_engine = OcrEngine(provider="cpu", ocr_model="accurate")
+    roi_480 = _make_bgr(77, 512, color=(60, 60, 60))
+    res_acc = acc_engine.detect_rescue_batch([roi_480])
+    assert len(res_acc) == 1
+    assert len(res_acc[0]) == 1
+    assert det_calls[-1][0] == "server_det"
+    assert det_calls[-1][1] == (1, 3, 96, 640)
+    assert det_calls[-1][2] == pytest.approx(0.45)
+
+    det_calls.clear()
+    fast_engine = OcrEngine(provider="cpu", ocr_model="fast")
+    res_fast = fast_engine.detect_rescue_batch([roi_480])
+    assert len(res_fast) == 1
+    assert len(res_fast[0]) == 1
+    assert det_calls[-1][0] == "mobile_det"
+    assert det_calls[-1][1][2] == 128
+    assert det_calls[-1][1][3] >= 832
+    assert fast_engine._engine is None
 

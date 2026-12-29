@@ -53,6 +53,7 @@ def extract_subtitles_deep(
     scan_progress_cb: Callable[[int, int], None] | None = None,
     ocr_progress_cb: Callable[[int, int], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    frame_h: int | None = None,
 ) -> list[OcrSegment]:
     """Convenience wrapper executing Stage 1 detection followed by Stage 2 Majority Voting."""
     spans, frame_pts_ms = detect_subtitle_spans(
@@ -63,6 +64,7 @@ def extract_subtitles_deep(
         config,
         scan_progress_cb=scan_progress_cb,
         cancel_check=cancel_check,
+        frame_h=frame_h,
     )
     return recognize_spans_with_voting(
         spans,

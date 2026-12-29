@@ -1259,3 +1259,126 @@ def test_deep_extractor_facade_reexports_span_detector_and_span_voter():
     assert span_voter._is_strict_same_cue is deep_extractor._is_strict_same_cue
     assert span_voter.recognize_spans_with_voting is deep_extractor.recognize_spans_with_voting
     assert callable(deep_extractor.extract_subtitles_deep)
+
+
+def _draw_outlined_text_roi(text_seed: int, *, h: int = 77, w: int = 512, x_offset: int = 180) -> np.ndarray:
+    img = np.full((h, w, 3), (45, 70, 95), dtype=np.uint8)
+    for k in range(3):
+        x0 = x_offset + k * 36
+        cv2.rectangle(img, (x0 - 2, 22), (x0 + 24, 54), (10, 10, 10), thickness=-1)
+        if (text_seed + k) % 2 == 0:
+            cv2.line(img, (x0 + 2, 28), (x0 + 20, 28), (245, 245, 245), thickness=3)
+            cv2.line(img, (x0 + 11, 28), (x0 + 11, 50), (245, 245, 245), thickness=3)
+            cv2.line(img, (x0 + 2, 48), (x0 + 20, 48), (245, 245, 245), thickness=3)
+        else:
+            cv2.rectangle(img, (x0 + 2, 26), (x0 + 20, 50), (245, 245, 245), thickness=3)
+    return img
+
+
+def test_stage1_stroke_persistence_gap_rescue_recovers_missed_hardsub_without_touching_blank():
+    cfg = ExtractConfig(coarse_step=2, min_duration_ms=120)
+    blank = np.full((77, 512, 3), (45, 70, 95), dtype=np.uint8)
+    sub_roi = _draw_outlined_text_roi(1)
+
+    frames: list[FrameSlice] = []
+    for idx in range(26):
+        pts_ms = idx * 40
+        roi = sub_roi.copy() if 8 <= idx <= 19 else blank.copy()
+        frames.append(FrameSlice(frame_index=idx, pts_ms=pts_ms, bgr_roi=roi))
+
+    rescue_calls = 0
+
+    class BlindMobileRescueEngine(OcrEngine):
+        def __init__(self) -> None:
+            super().__init__(provider="cpu", ocr_callable=lambda _img: (None, None))
+
+        def detect_grid_batch(self, rois: list[np.ndarray]):
+            return [[] for _ in rois]
+
+        def detect_rescue_batch(self, rois: list[np.ndarray]):
+            nonlocal rescue_calls
+            rescue_calls += len(rois)
+            out = []
+            for r in rois:
+                has_bright = bool(np.count_nonzero(r > 220) > 80)
+                out.append([(0.34, 0.25, 0.62, 0.72)] if has_bright else [])
+            return out
+
+    eng = BlindMobileRescueEngine()
+    spans, frame_pts_ms = detect_subtitle_spans(frames, 25.0, 0, eng, cfg, frame_h=480)
+
+    assert len(spans) == 1
+    assert spans[0].start_ms <= 360
+    assert spans[0].end_ms >= 760
+    assert 0 < rescue_calls < len(frames)
+
+    rescue_calls = 0
+    blank_frames = [
+        FrameSlice(frame_index=idx, pts_ms=idx * 40, bgr_roi=blank.copy())
+        for idx in range(20)
+    ]
+    spans_blank, _ = detect_subtitle_spans(blank_frames, 25.0, 0, eng, cfg, frame_h=480)
+    assert spans_blank == []
+    assert rescue_calls == 0
+
+
+def test_stage2_clean_early_exit_does_not_swallow_visually_distinct_edge_cue():
+    cfg = ExtractConfig(conf_threshold=0.85, min_duration_ms=120)
+    frame_pts_ms = [i * 120 for i in range(13)]
+    span = _DetectedSpan(
+        start_idx=0,
+        end_idx=11,
+        start_ms=0,
+        end_ms=frame_pts_ms[12],
+        union_rect=_FIXED_BOX,
+    )
+    cue_a_img = _draw_outlined_text_roi(0, x_offset=100)
+    cue_b_img = _draw_outlined_text_roi(1, x_offset=290)
+    for idx in range(12):
+        base = cue_a_img.copy() if idx <= 9 else cue_b_img.copy()
+        base[0, 0] = (idx, 0, 0)
+        span.add_sample(idx, frame_pts_ms[idx], base)
+
+    class EdgeCueEngine(OcrEngine):
+        def __init__(self) -> None:
+            super().__init__(provider="cpu", ocr_callable=lambda _img: (None, None))
+
+        def recognize_roi(self, bgr_roi: np.ndarray, *, brightness_filter: bool = False):
+            left_bright = int(np.count_nonzero(bgr_roi[:, :240] > 220))
+            right_bright = int(np.count_nonzero(bgr_roi[:, 240:] > 220))
+            if right_bright > left_bright:
+                return ("短尾句", 0.99)
+            return ("前面的长台词", 0.99)
+
+    segs = recognize_spans_with_voting([span], frame_pts_ms, EdgeCueEngine(), cfg)
+    assert [s.text for s in segs] == ["前面的长台词", "短尾句"]
+
+
+def test_stage2_empty_early_exit_does_not_drop_glare_obscured_short_span():
+    cfg = ExtractConfig(conf_threshold=0.85, min_duration_ms=120)
+    frame_pts_ms = [i * 100 for i in range(11)]
+    span = _DetectedSpan(
+        start_idx=0,
+        end_idx=9,
+        start_ms=0,
+        end_ms=frame_pts_ms[10],
+        union_rect=_FIXED_BOX,
+    )
+    glare = np.full((77, 512, 3), 245, dtype=np.uint8)
+    normal = _draw_outlined_text_roi(0)
+    for idx in range(10):
+        img = glare.copy() if idx in (1, 2, 4, 5, 7, 8) else normal.copy()
+        span.add_sample(idx, frame_pts_ms[idx], img)
+
+    class GlareSpanEngine(OcrEngine):
+        def __init__(self) -> None:
+            super().__init__(provider="cpu", ocr_callable=lambda _img: (None, None))
+
+        def recognize_roi(self, bgr_roi: np.ndarray, *, brightness_filter: bool = False):
+            if float(bgr_roi.mean()) > 200.0:
+                return ("", 0.0)
+            return ("闪光中的字幕", 0.97)
+
+    segs = recognize_spans_with_voting([span], frame_pts_ms, GlareSpanEngine(), cfg)
+    assert len(segs) == 1
+    assert segs[0].text == "闪光中的字幕"

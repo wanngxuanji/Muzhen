@@ -489,6 +489,76 @@ def _sample_mean_luma(bgr: np.ndarray | None) -> float | None:
     return float(bgr.mean())
 
 
+def _compact_highpass_luma(bgr: np.ndarray | None) -> tuple[np.ndarray, bool]:
+    if bgr is None or bgr.size == 0 or bgr.ndim < 2:
+        return (np.zeros((16, 64), dtype=np.float32), True)
+    if bgr.ndim == 3 and bgr.shape[2] >= 3:
+        gray = cv2.cvtColor(bgr[:, :, :3], cv2.COLOR_BGR2GRAY)
+    else:
+        gray = bgr if bgr.ndim == 2 else bgr[:, :, 0]
+    small = cv2.resize(gray, (64, 16), interpolation=cv2.INTER_AREA).astype(np.float32)
+    luma = small - cv2.GaussianBlur(small, (7, 7), 0)
+    luma -= float(luma.mean())
+    norm = float(np.linalg.norm(luma))
+    if norm < 25.0:
+        return (np.zeros((16, 64), dtype=np.float32), True)
+    return (luma / norm, False)
+
+
+def _edge_samples_visually_consistent(
+    n: int,
+    initial_probes: list[int],
+    get_bgr: Callable[[int], np.ndarray | None],
+) -> bool:
+    """Verify span start/end samples visually match the nearest initial interior probe."""
+    if n < 6 or not initial_probes:
+        return True
+    first_probe = initial_probes[0]
+    last_probe = initial_probes[-1]
+    pairs: list[tuple[int, int]] = []
+    if first_probe > 0:
+        pairs.append((0, first_probe))
+    if last_probe < n - 1:
+        pairs.append((n - 1, last_probe))
+    for edge_idx, ref_idx in pairs:
+        edge_patch, edge_flat = _compact_highpass_luma(get_bgr(edge_idx))
+        ref_patch, ref_flat = _compact_highpass_luma(get_bgr(ref_idx))
+        if edge_flat and ref_flat:
+            continue
+        if edge_flat != ref_flat:
+            return False
+        ncc = float(np.sum(edge_patch * ref_patch))
+        if ncc < 0.55:
+            return False
+    return True
+
+
+def _has_clearer_unprobed_sample(
+    n: int,
+    initial_probes: list[int],
+    get_bgr: Callable[[int], np.ndarray | None],
+) -> bool:
+    """Return True if all initial probes appear glare-obscured compared to an unprobed frame."""
+    probed_set = set(initial_probes)
+    probed_lumas = [
+        val
+        for i in initial_probes
+        if (val := _sample_mean_luma(get_bgr(i))) is not None
+    ]
+    if not probed_lumas:
+        return False
+    min_probed_luma = min(probed_lumas)
+    if min_probed_luma < 185.0:
+        return False
+    for i in range(n):
+        if i in probed_set:
+            continue
+        cand_luma = _sample_mean_luma(get_bgr(i))
+        if cand_luma is not None and (min_probed_luma - cand_luma) >= 35.0:
+            return True
+    return False
+
+
 def _select_initial_probes(
     n: int,
     get_bgr: Callable[[int], np.ndarray | None],
@@ -657,6 +727,11 @@ def recognize_spans_with_voting(
                 eval_sample(idx)
 
             init_votes = [eval_cache[i] for i in initial_probes if eval_cache.get(i) is not None]
+            edges_consistent = (
+                _edge_samples_visually_consistent(n, initial_probes, get_bgr)
+                if (n >= 4 and len(init_votes) == len(initial_probes) and len(initial_probes) >= 3)
+                else True
+            )
             clean_early_exit = (
                 n >= 4
                 and len(initial_probes) >= 3
@@ -669,13 +744,28 @@ def recognize_spans_with_voting(
                 and not _has_low_conf_ascii_edge_noise(
                     init_votes[0].text, min(v.conf for v in init_votes), config.conf_threshold
                 )
+                and edges_consistent
             )
-            empty_early_exit = n >= 4 and len(initial_probes) >= 2 and len(init_votes) == 0 and dur <= 1200
+            empty_early_exit = (
+                n >= 4
+                and len(initial_probes) >= 2
+                and len(init_votes) == 0
+                and dur <= 1200
+                and not _has_clearer_unprobed_sample(n, initial_probes, get_bgr)
+            )
 
             if n >= 4 and not clean_early_exit and not empty_early_exit:
                 max_votes = min(n, max(5, min(9, int(dur // 700) + 2)))
+                if not edges_consistent:
+                    for edge_idx in (0, n - 1):
+                        if edge_idx not in eval_cache:
+                            eval_sample(edge_idx)
                 for idx in _pick_expansion_probes(n, set(eval_cache.keys()), max_votes):
                     eval_sample(idx)
+                if not any(v is not None for v in eval_cache.values()):
+                    for edge_idx in (0, n - 1):
+                        if edge_idx not in eval_cache:
+                            eval_sample(edge_idx)
 
             evaluated = sorted((idx, v) for idx, v in eval_cache.items() if v is not None)
             if evaluated:

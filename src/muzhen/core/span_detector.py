@@ -12,6 +12,7 @@ import numpy as np
 
 from muzhen.core.models import ExtractConfig, ExtractionCancelled
 from muzhen.core.ocr_engine import OcrEngine
+from muzhen.core.subtitle_mask import build_stroke_mask, mask_iou
 from muzhen.core.video_reader import FrameSlice
 
 __all__ = [
@@ -34,6 +35,8 @@ _ROI_GRAY_W = 640
 _ROI_GRAY_H = 64
 _PROGRESS_INTERVAL_SEC = 0.08
 _PROGRESS_UNTHROTTLED_FRAMES = 16
+_GAP_RESCUE_FG_RATIO_MIN = 0.0025
+_GAP_RESCUE_STROKE_IOU_MIN = 0.40
 
 
 @dataclass(slots=True)
@@ -406,8 +409,9 @@ def detect_subtitle_spans(
     *,
     scan_progress_cb: Callable[[int, int], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    frame_h: int | None = None,
 ) -> tuple[list[_DetectedSpan], list[int]]:
-    """Stage 1: Single-pass streaming 4D Det Mobile + ring-buffer exact frame refinement."""
+    """Stage 1: Single-pass streaming 4D Det Mobile + stroke-persistence rescue + boundary refinement."""
     safe_fps = max(1.0, float(fps))
     if config.coarse_step == 1:
         sample_step = 1
@@ -419,6 +423,17 @@ def detect_subtitle_spans(
         sample_step = max(2, int(round(safe_fps / 12.5)))
 
     det_batch_size = max(1, int(getattr(ocr_engine, "det_batch_size", _DET_BATCH_SIZE)))
+    rescue_fn = getattr(ocr_engine, "detect_rescue_batch", None)
+    uses_default_rescue = (
+        type(ocr_engine).detect_rescue_batch is OcrEngine.detect_rescue_batch
+        if hasattr(type(ocr_engine), "detect_rescue_batch")
+        else False
+    )
+    is_injected_double = bool(
+        getattr(ocr_engine, "_injected_callable", False)
+        or getattr(ocr_engine, "_injected_det_callable", False)
+    )
+    can_rescue = callable(rescue_fn) and not (uses_default_rescue and is_injected_double)
 
     spans: list[_DetectedSpan] = []
     frame_pts_ms: list[int] = []
@@ -428,23 +443,65 @@ def detect_subtitle_spans(
     active: _DetectedSpan | None = None
     prev_coarse_idx: int | None = None
     last_queued_coarse_idx = -1
+    prev_empty_mask: np.ndarray | None = None
+    active_was_rescued = False
 
     last_progress_ts = 0.0
     last_emitted_idx = -1
     last_frame_index = -1
     last_raw_pts_ms = 0
 
+    def detect_mid_frames(mid_rois: list[np.ndarray], *, prefer_rescue: bool) -> list[list[tuple[float, float, float, float]]]:
+        if prefer_rescue and can_rescue and rescue_fn is not None:
+            return rescue_fn(mid_rois)
+        return ocr_engine.detect_grid_batch(mid_rois)
+
     def process_batch() -> None:
-        nonlocal active, prev_coarse_idx
+        nonlocal active, prev_coarse_idx, prev_empty_mask, active_was_rescued
         if not batch_coarse_idxs:
             return
 
         rois = [frame_buf[idx][1] for idx in batch_coarse_idxs]
-        batch_boxes = ocr_engine.detect_grid_batch(rois)
+        batch_boxes = list(ocr_engine.detect_grid_batch(rois))
+        rescued_positions: set[int] = set()
 
-        for curr_idx, boxes in zip(batch_coarse_idxs, batch_boxes):
+        if can_rescue and rescue_fn is not None:
+            rescue_candidates: list[int] = []
+            for pos, boxes in enumerate(batch_boxes):
+                if boxes:
+                    prev_empty_mask = None
+                    continue
+                roi = rois[pos]
+                if roi is None or roi.size == 0:
+                    prev_empty_mask = None
+                    continue
+                mask = build_stroke_mask(roi, config, frame_h=frame_h)
+                fg_ratio = float(np.count_nonzero(mask)) / float(max(1, mask.size))
+                if fg_ratio >= _GAP_RESCUE_FG_RATIO_MIN:
+                    if (
+                        prev_empty_mask is not None
+                        and prev_empty_mask.shape == mask.shape
+                        and mask_iou(prev_empty_mask, mask) >= _GAP_RESCUE_STROKE_IOU_MIN
+                    ):
+                        rescue_candidates.append(pos)
+                        if pos > 0 and not batch_boxes[pos - 1]:
+                            rescue_candidates.append(pos - 1)
+                    prev_empty_mask = mask
+                else:
+                    prev_empty_mask = None
+
+            if rescue_candidates:
+                unique_pos = sorted(set(rescue_candidates))
+                rescue_results = rescue_fn([rois[p] for p in unique_pos])
+                for p, r_boxes in zip(unique_pos, rescue_results):
+                    if r_boxes:
+                        batch_boxes[p] = r_boxes
+                        rescued_positions.add(p)
+
+        for pos, (curr_idx, boxes) in enumerate(zip(batch_coarse_idxs, batch_boxes)):
             curr_rel_ms, curr_bgr = frame_buf[curr_idx]
             curr_sig = _compute_tight_signature(curr_bgr, boxes) if boxes else None
+            curr_rescued = pos in rescued_positions
             prev_idx = prev_coarse_idx
 
             if active is None:
@@ -454,8 +511,9 @@ def detect_subtitle_spans(
                     onset_frames_rev: list[tuple[int, int, np.ndarray]] = []
                     if prev_idx is not None and curr_idx - prev_idx > 1:
                         mid_idxs = list(range(prev_idx + 1, curr_idx))
-                        mid_boxes_list = ocr_engine.detect_grid_batch(
-                            [frame_buf[i][1] for i in mid_idxs]
+                        mid_boxes_list = detect_mid_frames(
+                            [frame_buf[i][1] for i in mid_idxs],
+                            prefer_rescue=curr_rescued,
                         )
                         for i, m_boxes in reversed(list(zip(mid_idxs, mid_boxes_list))):
                             if not m_boxes:
@@ -482,12 +540,14 @@ def detect_subtitle_spans(
                         onset_frames_rev,
                         frame_pts_ms,
                     )
+                    active_was_rescued = curr_rescued
             else:
                 if curr_sig is None:
                     if prev_idx is not None and curr_idx - prev_idx > 1:
                         mid_idxs = list(range(prev_idx + 1, curr_idx))
-                        mid_boxes_list = ocr_engine.detect_grid_batch(
-                            [frame_buf[i][1] for i in mid_idxs]
+                        mid_boxes_list = detect_mid_frames(
+                            [frame_buf[i][1] for i in mid_idxs],
+                            prefer_rescue=active_was_rescued,
                         )
                         for i, m_boxes in zip(mid_idxs, mid_boxes_list):
                             if not m_boxes:
@@ -513,12 +573,15 @@ def detect_subtitle_spans(
                                 break
                     spans.append(active)
                     active = None
+                    active_was_rescued = False
                 elif active.last_sig is None or _tight_signatures_same_cue(
                     active.last_sig, curr_sig
                 ):
                     active.end_idx = curr_idx
                     active.end_ms = curr_rel_ms
                     active.last_sig = curr_sig
+                    if curr_rescued:
+                        active_was_rescued = True
                     alpha = 0.35
                     r_prev = active.union_rect
                     u_rect = curr_sig.union_rect
@@ -537,8 +600,9 @@ def detect_subtitle_spans(
 
                     if prev_idx is not None and curr_idx - prev_idx > 1:
                         mid_idxs = list(range(prev_idx + 1, curr_idx))
-                        mid_boxes_list = ocr_engine.detect_grid_batch(
-                            [frame_buf[i][1] for i in mid_idxs]
+                        mid_boxes_list = detect_mid_frames(
+                            [frame_buf[i][1] for i in mid_idxs],
+                            prefer_rescue=(active_was_rescued or curr_rescued),
                         )
                         classified: list[tuple[int, str, TightSignature | None]] = []
                         for i, m_boxes in zip(mid_idxs, mid_boxes_list):
@@ -555,7 +619,7 @@ def detect_subtitle_spans(
                                 classified.append((i, label, m_sig))
 
                         a_end_pos = 0
-                        for pos, (i, label, m_sig) in enumerate(classified):
+                        for pos_c, (i, label, m_sig) in enumerate(classified):
                             if label != "A":
                                 break
                             m_rel_ms, m_bgr = frame_buf[i]
@@ -563,11 +627,11 @@ def detect_subtitle_spans(
                             active.end_ms = m_rel_ms
                             active.last_sig = m_sig
                             active.add_sample(i, m_rel_ms, m_bgr)
-                            a_end_pos = pos + 1
+                            a_end_pos = pos_c + 1
 
                         b_onset_rev: list[tuple[int, int, np.ndarray]] = []
-                        for pos in range(len(classified) - 1, a_end_pos - 1, -1):
-                            i, label, _m_sig = classified[pos]
+                        for pos_c in range(len(classified) - 1, a_end_pos - 1, -1):
+                            i, label, _m_sig = classified[pos_c]
                             if label != "B":
                                 break
                             m_rel_ms, m_bgr = frame_buf[i]
@@ -586,6 +650,7 @@ def detect_subtitle_spans(
                         b_onset_frames,
                         frame_pts_ms,
                     )
+                    active_was_rescued = curr_rescued
 
             prev_coarse_idx = curr_idx
 

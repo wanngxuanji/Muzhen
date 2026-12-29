@@ -30,7 +30,7 @@
 
 ## Download
 
-1. Download **`Muzhen-v2.3.0-win64-portable.zip`** from [**GitHub Releases**](https://github.com/wanngxuanji/Muzhen/releases).
+1. Download **`Muzhen-v2.3.1-win64-portable.zip`** from [**GitHub Releases**](https://github.com/wanngxuanji/Muzhen/releases).
 2. Extract to any folder and run **`Muzhen.exe`**.
 
 > On first extraction (or **Test Frame**), Muzhen downloads the `ch_PP-OCRv5` ONNX models once into `./models`. Subsequent runs work offline.

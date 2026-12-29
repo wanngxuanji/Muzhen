@@ -25,8 +25,12 @@ _DET_HORIZONTAL_EXPAND_RATIO = 0.0
 _DET_FRAGMENT_MERGE_GAP_RATIO = 0.85
 _DEFAULT_TEXT_SCORE = 0.5
 _DET_MOBILE_THRESH = 0.30
-_DET_MOBILE_BOX_THRESH = 0.55
+_DET_MOBILE_BOX_THRESH = 0.35
+_DET_RESCUE_BOX_THRESH = 0.45
+_DET_BATCH_MIN_HEIGHT = 96
 _DET_BATCH_MAX_WIDTH = 640
+_DET_RESCUE_MOBILE_MIN_HEIGHT = 128
+_DET_RESCUE_MOBILE_MAX_WIDTH = 960
 _DET_BATCH_SIZE_DML = 16
 _DET_BATCH_SIZE_CPU = 8
 _MIN_DET_BOX_W_RATIO = 0.01
@@ -484,14 +488,27 @@ def _polys_to_normalized_boxes(
     orig_h: int,
 ) -> list[tuple[float, float, float, float]]:
     """Convert polygon detections in ROI pixel coordinates into normalized [0, 1] boxes."""
+    return _polys_to_normalized_boxes_padded(boxes_arr, orig_w, orig_h, 0, 0)
+
+
+def _polys_to_normalized_boxes_padded(
+    boxes_arr: Any,
+    content_w: int,
+    content_h: int,
+    pad_top: int,
+    pad_left: int,
+) -> list[tuple[float, float, float, float]]:
+    """Map polygon coordinates in replicate-padded space back into [0, 1] content bounds."""
     if boxes_arr is None or len(boxes_arr) == 0:
         return []
-    inv_w = 1.0 / max(1.0, float(orig_w))
-    inv_h = 1.0 / max(1.0, float(orig_h))
+    cw = max(1.0, float(content_w))
+    ch = max(1.0, float(content_h))
+    inv_w = 1.0 / cw
+    inv_h = 1.0 / ch
     normalized: list[tuple[float, float, float, float]] = []
     for poly in boxes_arr:
-        xs = [float(p[0]) for p in poly]
-        ys = [float(p[1]) for p in poly]
+        xs = [max(0.0, min(cw, float(p[0]) - float(pad_left))) for p in poly]
+        ys = [max(0.0, min(ch, float(p[1]) - float(pad_top))) for p in poly]
         nx1 = max(0.0, min(1.0, min(xs) * inv_w))
         nx2 = max(0.0, min(1.0, max(xs) * inv_w))
         ny1 = max(0.0, min(1.0, min(ys) * inv_h))
@@ -499,6 +516,52 @@ def _polys_to_normalized_boxes(
         if (nx2 - nx1) > _MIN_DET_BOX_W_RATIO and (ny2 - ny1) > _MIN_DET_BOX_H_RATIO:
             normalized.append((nx1, ny1, nx2, ny2))
     return normalized
+
+
+def _prepare_det_4d_roi(
+    roi: np.ndarray,
+    *,
+    min_h: int = _DET_BATCH_MIN_HEIGHT,
+    max_w: int = _DET_BATCH_MAX_WIDTH,
+    max_h: int = _DET_LIMIT_SIDE_LEN,
+) -> tuple[np.ndarray, int, int, int, int]:
+    """Scale an ROI uniformly preserving aspect ratio and replicate-pad to a multiple of 32."""
+    h0, w0 = roi.shape[:2]
+    target_scale = float(min_h) / float(h0) if h0 < min_h else 1.0
+    max_scale = min(float(max_w) / float(w0), float(max_h) / float(h0))
+    scale = min(target_scale, max_scale)
+
+    cw = max(1, int(round(w0 * scale)))
+    ch = max(1, int(round(h0 * scale)))
+    if cw != w0 or ch != h0:
+        interp = cv2.INTER_AREA if (cw < w0 or ch < h0) else cv2.INTER_LINEAR
+        resized = cv2.resize(roi, (cw, ch), interpolation=interp)
+    else:
+        resized = roi
+
+    rw = max(32, int(math.ceil(cw / 32.0)) * 32)
+    rh = max(32, int(math.ceil(ch / 32.0)) * 32)
+    if h0 >= 48:
+        rh = max(64, rh)
+
+    pad_w = max(0, rw - cw)
+    pad_h = max(0, rh - ch)
+    pad_left = pad_w // 2
+    pad_right = pad_w - pad_left
+    pad_top = pad_h // 2
+    pad_bottom = pad_h - pad_top
+    if pad_w > 0 or pad_h > 0:
+        padded = cv2.copyMakeBorder(
+            resized,
+            pad_top,
+            pad_bottom,
+            pad_left,
+            pad_right,
+            cv2.BORDER_REPLICATE,
+        )
+    else:
+        padded = resized
+    return (padded, cw, ch, pad_top, pad_left)
 
 
 class OcrEngine:
@@ -722,8 +785,12 @@ class OcrEngine:
         self,
         det_model: Any,
         rois: list[np.ndarray],
+        *,
+        min_h: int = _DET_BATCH_MIN_HEIGHT,
+        max_w: int = _DET_BATCH_MAX_WIDTH,
+        box_thresh_override: float | None = None,
     ) -> list[list[tuple[float, float, float, float]]]:
-        """Run ch_PP-OCRv5 Det Mobile natively on dynamic 4D NCHW batches without black padding."""
+        """Run DBNet Det natively on aspect-preserving replicate-padded 4D NCHW batches."""
         out_boxes: list[list[tuple[float, float, float, float]]] = [[] for _ in rois]
         batch_size = self.det_batch_size
 
@@ -735,55 +802,147 @@ class OcrEngine:
         std = np.array(raw_std if raw_std is not None else [0.5, 0.5, 0.5], dtype=np.float32).reshape(
             1, 1, 1, 3
         )
-        box_thresh = float(getattr(det_model.postprocess_op, "box_thresh", _DET_MOBILE_BOX_THRESH))
+        post_op = det_model.postprocess_op
+        orig_box_thresh = getattr(post_op, "box_thresh", _DET_MOBILE_BOX_THRESH)
+        has_box_thresh_attr = hasattr(post_op, "box_thresh")
+        box_thresh = float(
+            box_thresh_override if box_thresh_override is not None else orig_box_thresh
+        )
+        if box_thresh_override is not None and has_box_thresh_attr:
+            post_op.box_thresh = box_thresh
 
-        for start in range(0, len(rois), batch_size):
-            chunk = rois[start : start + batch_size]
-            valid_entries: list[tuple[int, np.ndarray, int, int]] = []
-            for offset, raw_roi in enumerate(chunk):
-                roi = _normalize_det_roi(raw_roi)
-                if roi is None:
+        try:
+            for start in range(0, len(rois), batch_size):
+                chunk = rois[start : start + batch_size]
+                valid_entries: list[tuple[int, np.ndarray]] = []
+                for offset, raw_roi in enumerate(chunk):
+                    roi = _normalize_det_roi(raw_roi)
+                    if roi is None:
+                        continue
+                    valid_entries.append((start + offset, roi))
+
+                if not valid_entries:
                     continue
-                valid_entries.append((start + offset, roi, roi.shape[0], roi.shape[1]))
 
-            if not valid_entries:
-                continue
+                first_pad, cw0, ch0, pt0, pl0 = _prepare_det_4d_roi(
+                    valid_entries[0][1],
+                    min_h=min_h,
+                    max_w=max_w,
+                )
+                rh, rw = first_pad.shape[:2]
 
-            _, _, h0, w0 = valid_entries[0]
-            scale = min(
-                1.0,
-                float(_DET_BATCH_MAX_WIDTH) / float(w0),
-                float(_DET_LIMIT_SIDE_LEN) / float(h0),
-            )
-            tw = max(32, round(w0 * scale))
-            th = max(32, round(h0 * scale))
-            rw = max(32, int(round(tw / 32.0)) * 32)
-            rh = max(32, int(math.ceil(th / 32.0)) * 32)
-            if h0 >= 48:
-                rh = max(64, rh)
+                batch_uint8 = np.empty((len(valid_entries), rh, rw, 3), dtype=np.uint8)
+                entry_metas: list[tuple[int, int, int, int, int]] = []
+                for idx, (orig_idx, roi) in enumerate(valid_entries):
+                    if idx == 0:
+                        padded, cw, ch, pt, pl = first_pad, cw0, ch0, pt0, pl0
+                    else:
+                        padded, cw, ch, pt, pl = _prepare_det_4d_roi(
+                            roi,
+                            min_h=min_h,
+                            max_w=max_w,
+                        )
+                        if padded.shape[:2] != (rh, rw):
+                            interp = (
+                                cv2.INTER_AREA
+                                if (roi.shape[1] > rw or roi.shape[0] > rh)
+                                else cv2.INTER_LINEAR
+                            )
+                            padded = cv2.resize(roi, (rw, rh), interpolation=interp)
+                            cw, ch, pt, pl = rw, rh, 0, 0
+                    batch_uint8[idx] = padded
+                    entry_metas.append((orig_idx, cw, ch, pt, pl))
 
-            batch_uint8 = np.empty((len(valid_entries), rh, rw, 3), dtype=np.uint8)
-            for idx, (_orig_idx, roi, orig_h, orig_w) in enumerate(valid_entries):
-                if orig_h != rh or orig_w != rw:
-                    interp = cv2.INTER_AREA if (orig_w > rw or orig_h > rh) else cv2.INTER_LINEAR
-                    batch_uint8[idx] = cv2.resize(roi, (rw, rh), interpolation=interp)
-                else:
-                    batch_uint8[idx] = roi
+                batch_f32 = batch_uint8.astype(np.float32) * (1.0 / 255.0)
+                batch_f32 -= mean
+                batch_f32 /= std
+                batch_tensor = np.ascontiguousarray(batch_f32.transpose((0, 3, 1, 2)))
 
-            batch_f32 = batch_uint8.astype(np.float32) * (1.0 / 255.0)
-            batch_f32 -= mean
-            batch_f32 /= std
-            batch_tensor = np.ascontiguousarray(batch_f32.transpose((0, 3, 1, 2)))
-
-            preds = det_model.session(batch_tensor)
-            for idx, (orig_idx, _roi, orig_h, orig_w) in enumerate(valid_entries):
-                pred_map = preds[idx : idx + 1]
-                if float(pred_map.max()) < box_thresh:
-                    continue
-                boxes, _scores = det_model.postprocess_op(pred_map, (orig_h, orig_w))
-                out_boxes[orig_idx] = _polys_to_normalized_boxes(boxes, orig_w, orig_h)
+                preds = det_model.session(batch_tensor)
+                for idx, (orig_idx, cw, ch, pt, pl) in enumerate(entry_metas):
+                    pred_map = preds[idx : idx + 1]
+                    if float(pred_map.max()) < box_thresh:
+                        continue
+                    boxes, _scores = post_op(pred_map, (rh, rw))
+                    out_boxes[orig_idx] = _polys_to_normalized_boxes_padded(
+                        boxes, cw, ch, pt, pl
+                    )
+        finally:
+            if box_thresh_override is not None and has_box_thresh_attr:
+                post_op.box_thresh = orig_box_thresh
 
         return out_boxes
+
+    def _resolve_det_model_for_engine(self, engine: Any) -> Any | None:
+        text_det = getattr(engine, "text_det", None)
+        if (
+            text_det is not None
+            and callable(getattr(text_det, "session", None))
+            and callable(getattr(text_det, "postprocess_op", None))
+        ):
+            return text_det
+        load_det = getattr(engine, "_load_det_model", None)
+        if callable(load_det):
+            try:
+                loaded = load_det()
+            except Exception as exc:
+                logger.warning("Failed to load Det model for 4D rescue batching (%s).", exc)
+                return None
+            if (
+                loaded is not None
+                and callable(getattr(loaded, "session", None))
+                and callable(getattr(loaded, "postprocess_op", None))
+            ):
+                return loaded
+        return None
+
+    def detect_rescue_batch(
+        self,
+        rois: list[np.ndarray],
+    ) -> list[list[tuple[float, float, float, float]]]:
+        """Verify suspicious gap ROIs using Server Det (Precision) or 128px Mobile Det (Turbo)."""
+        if not rois:
+            return []
+        if self._injected_callable or self._injected_det_callable:
+            return self.detect_grid_batch(rois)
+
+        with self._inference_lock:
+            if self.ocr_model == "accurate":
+                engine = self._ensure_engine()
+                det_model = self._resolve_det_model_for_engine(engine)
+                if det_model is not None:
+                    try:
+                        return self._detect_native_4d_batch(
+                            det_model,
+                            rois,
+                            min_h=_DET_BATCH_MIN_HEIGHT,
+                            max_w=_DET_BATCH_MAX_WIDTH,
+                            box_thresh_override=_DET_RESCUE_BOX_THRESH,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Server Det rescue batch failed (%s); falling back to per-ROI detection.",
+                            exc,
+                        )
+                return self._detect_per_roi_fallback(engine, rois)
+
+            det_engine = self._ensure_det_engine()
+            det_model = self._resolve_det_model_for_engine(det_engine)
+            if det_model is not None:
+                try:
+                    return self._detect_native_4d_batch(
+                        det_model,
+                        rois,
+                        min_h=_DET_RESCUE_MOBILE_MIN_HEIGHT,
+                        max_w=_DET_RESCUE_MOBILE_MAX_WIDTH,
+                        box_thresh_override=_DET_MOBILE_BOX_THRESH,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Secondary-scale Mobile Det rescue batch failed (%s); falling back to per-ROI.",
+                        exc,
+                    )
+            return self._detect_per_roi_fallback(det_engine, rois)
 
     def detect_grid_batch(
         self,

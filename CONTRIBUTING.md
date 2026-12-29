@@ -45,7 +45,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
 
 Optional flags for `scripts\build_release.ps1`:
 
-- `-Version 2.3.0`: override the version read from `pyproject.toml`.
+- `-Version 2.3.1`: override the version read from `pyproject.toml`.
 - `-BundleModels`: copy cached `.onnx` OCR models from `.venv` into `dist\Muzhen\models\` for offline portable archives.
 - `-SkipSmokeTest`: skip the headless `Muzhen.exe --smoke-test` verification step.
 

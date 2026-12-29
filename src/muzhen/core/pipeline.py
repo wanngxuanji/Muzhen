@@ -155,6 +155,7 @@ class ExtractionPipeline:
                 config,
                 scan_progress_cb=scan_progress,
                 cancel_check=cancel_check,
+                frame_h=meta.height,
             )
 
         _check_cancelled(cancel_check)
